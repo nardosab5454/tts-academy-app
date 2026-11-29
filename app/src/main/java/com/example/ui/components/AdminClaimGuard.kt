@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GppMaybe
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.ButtonDefaults
@@ -27,6 +28,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -197,6 +199,7 @@ fun AdminClaimGuard(
   content: @Composable (AdminClaimStatus) -> Unit
 ) {
   val claimState = rememberAdminClaimState(onRefreshComplete = onClaimRefreshed)
+  var isFallbackNoticeDismissed by remember { mutableStateOf(false) }
 
   when (val status = claimState.status) {
     is AdminClaimStatus.Verified -> {
@@ -255,7 +258,7 @@ fun AdminClaimGuard(
         else -> {
           Column(modifier = modifier.fillMaxWidth()) {
             AnimatedVisibility(
-              visible = true,
+              visible = !allowFallbackAdminAccess || !isFallbackNoticeDismissed,
               enter = fadeIn() + expandVertically(),
               exit = fadeOut() + shrinkVertically()
             ) {
@@ -267,12 +270,22 @@ fun AdminClaimGuard(
                   isFallbackActive = allowFallbackAdminAccess,
                   isRefreshing = claimState.isRefreshing,
                   onRefreshClick = claimState.refresh,
-                  modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                  onDismiss = if (allowFallbackAdminAccess) {
+                    { isFallbackNoticeDismissed = true }
+                  } else {
+                    null
+                  },
+                  modifier = Modifier.padding(
+                    horizontal = 16.dp,
+                    vertical = if (allowFallbackAdminAccess) 6.dp else 8.dp
+                  )
                 )
               }
             }
             if (allowFallbackAdminAccess) {
-              content(status)
+              Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                content(status)
+              }
             }
           }
         }
@@ -287,6 +300,7 @@ fun AdminClaimMissingWarningCard(
   isFallbackActive: Boolean,
   isRefreshing: Boolean,
   onRefreshClick: () -> Unit,
+  onDismiss: (() -> Unit)? = null,
   modifier: Modifier = Modifier
 ) {
   val containerColor = if (isFallbackActive) {
@@ -306,7 +320,7 @@ fun AdminClaimMissingWarningCard(
   }
 
   Card(
-    shape = RoundedCornerShape(16.dp),
+    shape = RoundedCornerShape(if (isFallbackActive) 12.dp else 16.dp),
     colors = CardDefaults.cardColors(containerColor = containerColor),
     border = BorderStroke(1.dp, borderColor),
     modifier = modifier
@@ -316,24 +330,19 @@ fun AdminClaimMissingWarningCard(
     Column(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(16.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp)
+        .padding(if (isFallbackActive) 12.dp else 16.dp),
+      verticalArrangement = Arrangement.spacedBy(if (isFallbackActive) 6.dp else 8.dp)
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        Box(
-          modifier = Modifier.size(36.dp),
-          contentAlignment = Alignment.Center
-        ) {
-          Icon(
-            imageVector = Icons.Default.GppMaybe,
-            contentDescription = stringResource(R.string.admin_claim_warning_icon_desc),
-            tint = contentColor,
-            modifier = Modifier.size(24.dp)
-          )
-        }
+        Icon(
+          imageVector = Icons.Default.GppMaybe,
+          contentDescription = stringResource(R.string.admin_claim_warning_icon_desc),
+          tint = contentColor,
+          modifier = Modifier.size(if (isFallbackActive) 20.dp else 24.dp)
+        )
         Column(modifier = Modifier.weight(1f)) {
           Text(
             text = stringResource(R.string.admin_claim_missing_title),
@@ -345,6 +354,21 @@ fun AdminClaimMissingWarningCard(
               text = status.email,
               style = MaterialTheme.typography.labelSmall,
               color = contentColor.copy(alpha = 0.85f)
+            )
+          }
+        }
+        if (onDismiss != null) {
+          IconButton(
+            onClick = onDismiss,
+            modifier = Modifier
+              .size(48.dp)
+              .testTag("admin_claim_dismiss_button")
+          ) {
+            Icon(
+              imageVector = Icons.Default.Close,
+              contentDescription = stringResource(R.string.admin_claim_dismiss_icon_desc),
+              tint = contentColor,
+              modifier = Modifier.size(18.dp)
             )
           }
         }
@@ -368,15 +392,17 @@ fun AdminClaimMissingWarningCard(
         )
       }
 
-      Spacer(modifier = Modifier.height(2.dp))
+      if (!isFallbackActive) {
+        Spacer(modifier = Modifier.height(2.dp))
+      }
 
       OutlinedButton(
         onClick = onRefreshClick,
         enabled = !isRefreshing,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, contentColor.copy(alpha = 0.5f)),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = contentColor),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         modifier = Modifier
           .defaultMinSize(minHeight = 48.dp)
           .testTag("admin_claim_refresh_button")

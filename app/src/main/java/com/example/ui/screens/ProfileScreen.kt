@@ -171,7 +171,8 @@ fun ProfileScreen(
   var isGeneratingCode by remember { mutableStateOf(false) }
   var showAllAdminCodes by remember { mutableStateOf(false) }
   val adminClaimState = rememberAdminClaimState()
-  val hasAdminAccess = adminClaimState.hasAdminClaim || user?.role == "ADMIN"
+  val isAdminRole = user?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN")
+  val hasAdminAccess = adminClaimState.hasAdminClaim || isAdminRole
 
   LazyColumn(
     modifier = modifier
@@ -284,14 +285,14 @@ fun ProfileScreen(
                   verticalAlignment = Alignment.CenterVertically
                 ) {
                   Icon(
-                    imageVector = if (user?.role == "ADMIN") Icons.Default.AdminPanelSettings else Icons.Default.School,
+                    imageVector = if (hasAdminAccess) Icons.Default.AdminPanelSettings else Icons.Default.School,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(14.dp)
                   )
                   Spacer(modifier = Modifier.width(4.dp))
                   Text(
-                    text = if (user?.role == "ADMIN") "ADMINISTRATOR" else "FRESHMAN STUDENT",
+                    text = if (hasAdminAccess) "ADMINISTRATOR" else "FRESHMAN STUDENT",
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.onPrimaryContainer
                   )
@@ -299,7 +300,7 @@ fun ProfileScreen(
               }
 
               // Premium Status Chip
-              val isPremium = user?.isPremium == true || user?.role == "ADMIN"
+              val isPremium = user?.isPremium == true || hasAdminAccess
               Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = if (isPremium) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
@@ -1196,7 +1197,7 @@ fun ProfileScreen(
     item {
       AdminClaimGuard(
         mode = AdminClaimGuardMode.HIDE_CONTROLS,
-        allowFallbackAdminAccess = user?.role == "ADMIN"
+        allowFallbackAdminAccess = isAdminRole
       ) {
         Card(
           modifier = Modifier

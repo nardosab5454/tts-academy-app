@@ -128,6 +128,7 @@ fun AdminPortalScreen(
   onDeleteCode: (String) -> Unit = {},
   onSyncCloud: () -> Unit = {},
   isSyncing: Boolean = false,
+  isAdminAccount: Boolean = true,
   modifier: Modifier = Modifier
 ) {
   var selectedTab by remember { mutableIntStateOf(0) }
@@ -172,28 +173,6 @@ fun AdminPortalScreen(
       onRefreshClick = onSyncCloud,
       isRefreshing = isSyncing
     )
-
-    AdminClaimGuard(
-      mode = AdminClaimGuardMode.WARN_AND_GATE,
-      allowFallbackAdminAccess = cloudDiagnostic == null || cloudDiagnostic.hasWriteReadyAuth,
-      onClaimRefreshed = onRefreshPermissions,
-      modifier = Modifier
-        .fillMaxWidth()
-        .weight(1f)
-    ) {
-      Column(modifier = Modifier.fillMaxSize()) {
-    ScrollableTabRow(
-      selectedTabIndex = selectedTab,
-      edgePadding = 16.dp
-    ) {
-      tabs.forEachIndexed { index, title ->
-        Tab(
-          selected = selectedTab == index,
-          onClick = { selectedTab = index },
-          text = { Text(title, style = MaterialTheme.typography.labelMedium) }
-        )
-      }
-    }
 
     val clipboardManager = LocalClipboardManager.current
 
@@ -308,6 +287,28 @@ fun AdminPortalScreen(
             Text("Refresh", style = MaterialTheme.typography.labelSmall)
           }
         }
+      }
+    }
+
+    AdminClaimGuard(
+      mode = AdminClaimGuardMode.WARN_AND_GATE,
+      allowFallbackAdminAccess = isAdminAccount || cloudDiagnostic?.hasWriteReadyAuth == true,
+      onClaimRefreshed = onRefreshPermissions,
+      modifier = Modifier
+        .fillMaxWidth()
+        .weight(1f)
+    ) {
+      Column(modifier = Modifier.fillMaxSize()) {
+    ScrollableTabRow(
+      selectedTabIndex = selectedTab,
+      edgePadding = 16.dp
+    ) {
+      tabs.forEachIndexed { index, title ->
+        Tab(
+          selected = selectedTab == index,
+          onClick = { selectedTab = index },
+          text = { Text(title, style = MaterialTheme.typography.labelMedium) }
+        )
       }
     }
 
@@ -1250,6 +1251,7 @@ private fun AdminAddQuestionTab(
   var expD by remember { mutableStateOf("") }
   var isSaving by remember { mutableStateOf(false) }
   var validationError by remember { mutableStateOf<String?>(null) }
+  var successMessage by remember { mutableStateOf<String?>(null) }
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
@@ -1339,11 +1341,35 @@ private fun AdminAddQuestionTab(
 
     if (!validationError.isNullOrBlank()) {
       item {
-        Text(
-          text = validationError!!,
-          color = MaterialTheme.colorScheme.error,
-          style = MaterialTheme.typography.bodySmall
-        )
+        Surface(
+          color = MaterialTheme.colorScheme.errorContainer,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth().testTag("admin_add_question_error")
+        ) {
+          Text(
+            text = validationError!!,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(12.dp)
+          )
+        }
+      }
+    }
+
+    if (!successMessage.isNullOrBlank()) {
+      item {
+        Surface(
+          color = SuccessGreen.copy(alpha = 0.14f),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth().testTag("admin_add_question_success")
+        ) {
+          Text(
+            text = successMessage!!,
+            color = SuccessGreen,
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.padding(12.dp)
+          )
+        }
       }
     }
 
@@ -1358,6 +1384,7 @@ private fun AdminAddQuestionTab(
             optA.isBlank() || optB.isBlank() -> validationError = "Please provide at least Option A and Option B."
             else -> {
               validationError = null
+              successMessage = null
               isSaving = true
               val q = QuestionEntity(
                 id = "Q_" + UUID.randomUUID().toString().take(6),
@@ -1392,6 +1419,7 @@ private fun AdminAddQuestionTab(
                   expB = ""
                   expC = ""
                   expD = ""
+                  successMessage = "Question published to cloud database and synced to students."
                 } else {
                   validationError = errMsg ?: "Failed to save question to cloud. Check admin permissions."
                 }
@@ -1482,6 +1510,7 @@ private fun AdminAddNoteTab(
   var markdownContent by remember { mutableStateOf("") }
   var isSaving by remember { mutableStateOf(false) }
   var validationError by remember { mutableStateOf<String?>(null) }
+  var successMessage by remember { mutableStateOf<String?>(null) }
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
@@ -1615,11 +1644,35 @@ private fun AdminAddNoteTab(
 
     if (!validationError.isNullOrBlank()) {
       item {
-        Text(
-          text = validationError!!,
-          color = MaterialTheme.colorScheme.error,
-          style = MaterialTheme.typography.bodySmall
-        )
+        Surface(
+          color = MaterialTheme.colorScheme.errorContainer,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth().testTag("admin_add_note_error")
+        ) {
+          Text(
+            text = validationError!!,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(12.dp)
+          )
+        }
+      }
+    }
+
+    if (!successMessage.isNullOrBlank()) {
+      item {
+        Surface(
+          color = SuccessGreen.copy(alpha = 0.14f),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth().testTag("admin_add_note_success")
+        ) {
+          Text(
+            text = successMessage!!,
+            color = SuccessGreen,
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.padding(12.dp)
+          )
+        }
       }
     }
 
@@ -1633,13 +1686,16 @@ private fun AdminAddNoteTab(
             title.isBlank() -> validationError = "Please enter a note title."
             else -> {
               validationError = null
+              successMessage = null
               isSaving = true
+              val noteTitle = title.trim()
+              val savedChapter = chapterNumber
               val note = NoteEntity(
                 id = "NOTE_" + UUID.randomUUID().toString().take(6),
                 courseId = resolvedCourseId,
                 topicId = selectedTopicId.ifBlank { "T_GEN" },
-                title = title.trim(),
-                chapterNumber = chapterNumber,
+                title = noteTitle,
+                chapterNumber = savedChapter,
                 summary = summary.trim(),
                 contentMarkdown = markdownContent.trim().ifBlank { summary.trim() },
                 keyFormulas = formulas.trim(),
@@ -1653,6 +1709,7 @@ private fun AdminAddNoteTab(
                   summary = ""
                   formulas = ""
                   markdownContent = ""
+                  successMessage = "Chapter $savedChapter note '$noteTitle' published to cloud database."
                 } else {
                   validationError = errMsg ?: "Failed to save note to cloud. Check admin permissions."
                 }
@@ -1862,14 +1919,15 @@ private fun AdminStudentsTab(
               Text(text = user.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
               Text(text = "${user.studentId} • ${user.department}", style = MaterialTheme.typography.bodySmall)
             }
+            val isUserAdmin = user.role.trim().uppercase() in setOf("ADMIN", "SUPER_ADMIN")
             Surface(
-              color = if (user.role == "ADMIN") AcademicGold.copy(alpha = 0.2f) else MaterialTheme.colorScheme.primaryContainer,
+              color = if (isUserAdmin) AcademicGold.copy(alpha = 0.2f) else MaterialTheme.colorScheme.primaryContainer,
               shape = RoundedCornerShape(6.dp)
             ) {
               Text(
                 text = user.role,
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = if (user.role == "ADMIN") AcademicGold else MaterialTheme.colorScheme.primary,
+                color = if (isUserAdmin) AcademicGold else MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
               )
             }
@@ -1879,13 +1937,14 @@ private fun AdminStudentsTab(
           HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
           Spacer(modifier = Modifier.height(8.dp))
 
+          val isUserAdminAction = user.role.trim().uppercase() in setOf("ADMIN", "SUPER_ADMIN")
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
           ) {
             Text(
-              text = if (user.role == "ADMIN") "Full Administrative Privileges" else "Standard Student Account",
+              text = if (isUserAdminAction) "Full Administrative Privileges" else "Standard Student Account",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1896,7 +1955,7 @@ private fun AdminStudentsTab(
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                 color = AcademicGold
               )
-            } else if (user.role == "ADMIN") {
+            } else if (isUserAdminAction) {
               OutlinedButton(
                 onClick = { onUpdateRole(user.id, "STUDENT") },
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -2051,11 +2110,18 @@ private fun AdminAccessCodesTab(
 
           if (!validationError.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(8.dp))
-            Text(
-              text = validationError!!,
-              color = MaterialTheme.colorScheme.error,
-              style = MaterialTheme.typography.bodySmall
-            )
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Text(
+                text = validationError!!,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(10.dp)
+              )
+            }
           }
 
           Spacer(modifier = Modifier.height(14.dp))

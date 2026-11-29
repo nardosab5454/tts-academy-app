@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -165,7 +166,7 @@ class TtsRepository(
     val fbUid = FirebaseAuth.getInstance().currentUser?.uid
     val user = if (!fbUid.isNullOrBlank()) userDao.getUserById(fbUid) else null
     val effectiveUser = if (user != null) {
-      user.copy(isPremium = user.role == "ADMIN" || user.isPremium)
+      user.copy(isPremium = isAdminRole(user.role) || user.isPremium)
     } else {
       null
     }
@@ -173,6 +174,11 @@ class TtsRepository(
 
     val theme = prefDao.getPreference("app_theme") ?: "SYSTEM"
     _appTheme.value = theme
+  }
+
+  fun isAdminRole(role: String?): Boolean {
+    val clean = role?.trim()?.uppercase()
+    return clean == "ADMIN" || clean == "SUPER_ADMIN"
   }
 
   fun isSystemAdminEmail(email: String): Boolean {
@@ -261,7 +267,7 @@ class TtsRepository(
       currentUser.collectLatest { user ->
         if (user != null && auth.currentUser != null) {
           coroutineScope {
-            if (user.role == "ADMIN") {
+            if (isAdminRole(user.role)) {
               launch {
                 collectWithRetry("users", { fs.observeAllUsers() }) { cloudUsers ->
                   if (cloudUsers.isNotEmpty()) {
@@ -269,11 +275,16 @@ class TtsRepository(
                       val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
                       if (cleanId.isNotBlank()) {
                         val existing = userDao.getUserById(cleanId)
-                        val isAdmin = profile.role.equals("ADMIN", ignoreCase = true)
+                        val isAdmin = isAdminRole(profile.role)
+                        val normalizedRole = when (profile.role.trim().uppercase()) {
+                          "SUPER_ADMIN" -> "SUPER_ADMIN"
+                          "ADMIN" -> "ADMIN"
+                          else -> profile.role.ifBlank { existing?.role ?: "STUDENT" }
+                        }
                         val isPrem = profile.isPremium || isAdmin
                         val currentUid = _currentUser.value?.id
                         if (existing == null) {
-                          val entity = profile.toEntity().copy(isPremium = isPrem, role = if (isAdmin) "ADMIN" else profile.role)
+                          val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
                           userDao.insertUser(entity)
                           if (currentUid == cleanId) {
                             _currentUser.value = entity
@@ -281,7 +292,7 @@ class TtsRepository(
                         } else {
                           val updated = existing.copy(
                             name = profile.name.ifBlank { existing.name },
-                            role = if (isAdmin) "ADMIN" else profile.role.ifBlank { existing.role },
+                            role = normalizedRole,
                             department = profile.department.ifBlank { existing.department },
                             studentId = profile.studentId.ifBlank { existing.studentId },
                             isPremium = existing.isPremium || isPrem
@@ -398,11 +409,16 @@ class TtsRepository(
       email = fbUser.email ?: (_currentUser.value?.email ?: ""),
       name = fbUser.displayName ?: (_currentUser.value?.name ?: "TTS Student")
     ).onSuccess { cloudSelf ->
-      val isAdmin = cloudSelf.role.equals("ADMIN", ignoreCase = true)
+      val isAdmin = isAdminRole(cloudSelf.role)
+      val resolvedRole = when (cloudSelf.role.trim().uppercase()) {
+        "SUPER_ADMIN" -> "SUPER_ADMIN"
+        "ADMIN" -> "ADMIN"
+        else -> "STUDENT"
+      }
       val existingSelf = userDao.getUserById(fbUser.uid)
       if (existingSelf != null) {
         val updatedSelf = existingSelf.copy(
-          role = if (isAdmin) "ADMIN" else "STUDENT",
+          role = resolvedRole,
           isPremium = existingSelf.isPremium || isAdmin || cloudSelf.isPremium,
           department = cloudSelf.department.ifBlank { existingSelf.department },
           studentId = cloudSelf.studentId.ifBlank { existingSelf.studentId }
@@ -504,18 +520,23 @@ class TtsRepository(
     }
 
     // Sync Users & Roles (only for authenticated admins)
-    if (FirebaseAuth.getInstance().currentUser != null && _currentUser.value?.role == "ADMIN") {
+    if (FirebaseAuth.getInstance().currentUser != null && isAdminRole(_currentUser.value?.role)) {
       fs.fetchLatestUsers().onSuccess { users ->
         if (users.isNotEmpty()) {
           users.forEach { profile ->
             val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
             if (cleanId.isNotBlank()) {
               val existing = userDao.getUserById(cleanId)
-              val isAdmin = profile.role.equals("ADMIN", ignoreCase = true)
+              val isAdmin = isAdminRole(profile.role)
+              val normalizedRole = when (profile.role.trim().uppercase()) {
+                "SUPER_ADMIN" -> "SUPER_ADMIN"
+                "ADMIN" -> "ADMIN"
+                else -> profile.role.ifBlank { existing?.role ?: "STUDENT" }
+              }
               val isPrem = profile.isPremium || isAdmin
               val currentUid = _currentUser.value?.id
               if (existing == null) {
-                val entity = profile.toEntity().copy(isPremium = isPrem, role = if (isAdmin) "ADMIN" else profile.role)
+                val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
                 userDao.insertUser(entity)
                 if (currentUid == cleanId) {
                   _currentUser.value = entity
@@ -523,7 +544,7 @@ class TtsRepository(
               } else {
                 val updated = existing.copy(
                   name = profile.name.ifBlank { existing.name },
-                  role = if (isAdmin) "ADMIN" else profile.role.ifBlank { existing.role },
+                  role = normalizedRole,
                   department = profile.department.ifBlank { existing.department },
                   studentId = profile.studentId.ifBlank { existing.studentId },
                   isPremium = existing.isPremium || isPrem
@@ -877,16 +898,20 @@ class TtsRepository(
     studentId: String = ""
   ): UserEntity = withContext(Dispatchers.IO) {
     val cleanEmail = email.trim()
-    val isAdminEmail = isSystemAdminEmail(cleanEmail) || role.equals("ADMIN", ignoreCase = true)
-    val effectiveRole = if (isAdminEmail) "ADMIN" else "STUDENT"
-    val effectivePremium = isAdminEmail || isPremium
+    val isAdminUser = isSystemAdminEmail(cleanEmail) || isAdminRole(role)
+    val effectiveRole = when {
+      role.trim().equals("SUPER_ADMIN", ignoreCase = true) -> "SUPER_ADMIN"
+      isAdminUser -> "ADMIN"
+      else -> "STUDENT"
+    }
+    val effectivePremium = isAdminUser || isPremium
 
     val existing = userDao.getUserById(uid)
     val user = if (existing != null) {
       val updated = existing.copy(
         name = name.ifBlank { existing.name },
         email = cleanEmail.ifBlank { existing.email },
-        role = if (isAdminEmail) "ADMIN" else effectiveRole,
+        role = effectiveRole,
         department = department.ifBlank { existing.department },
         studentId = studentId.ifBlank { existing.studentId },
         isPremium = effectivePremium || existing.isPremium
@@ -896,13 +921,13 @@ class TtsRepository(
     } else {
       val newUser = UserEntity(
         id = uid,
-        name = name.ifBlank { if (isAdminEmail) "System Administrator" else "TTS Student" },
+        name = name.ifBlank { if (isAdminUser) "System Administrator" else "TTS Student" },
         email = cleanEmail.ifBlank { "student@ttsacademy.edu" },
         password = "",
-        studentId = studentId.ifBlank { if (isAdminEmail) "SYS-ADMIN-01" else "STU-" + uid.take(6).uppercase() },
+        studentId = studentId.ifBlank { if (isAdminUser) "SYS-ADMIN-01" else "STU-" + uid.take(6).uppercase() },
         department = department.ifBlank { "General Freshman Studies" },
         role = effectiveRole,
-        avatarUrl = if (effectiveRole == "ADMIN") "avatar_admin" else "avatar_1",
+        avatarUrl = if (isAdminUser) "avatar_admin" else "avatar_1",
         streakDays = 1,
         questionsAnsweredCount = 0,
         correctAnswersCount = 0,
@@ -1276,7 +1301,15 @@ class TtsRepository(
     val fbUser = FirebaseAuth.getInstance().currentUser
       ?: throw IllegalStateException("Please sign in with your Google Admin account to publish access codes.")
     val admin = _currentUser.value
-    val isAuthorizedAdmin = admin?.role == "ADMIN" || isSystemAdminEmail(fbUser.email ?: "")
+    val isAuthorizedAdmin = isAdminRole(admin?.role) ||
+      isSystemAdminEmail(fbUser.email ?: "") ||
+      try {
+        val claims = fbUser.getIdToken(false).await().claims
+        val roleClaim = (claims["role"] as? String)?.trim()?.lowercase()
+        roleClaim == "admin" || roleClaim == "super_admin" || (claims["admin"] as? Boolean) == true
+      } catch (_: Exception) {
+        false
+      }
     if (!isAuthorizedAdmin) {
       throw IllegalStateException("Unauthorized: Only system administrators can generate access codes.")
     }
@@ -1403,7 +1436,7 @@ class TtsRepository(
   suspend fun unlockDeviceMaterials() = withContext(Dispatchers.IO) {
     // Only premium users can unlock materials
     _currentUser.value?.let { user ->
-      if (user.isPremium || user.role == "ADMIN") {
+      if (user.isPremium || isAdminRole(user.role)) {
         _isDeviceUnlocked.value = true
       }
     }
@@ -1446,7 +1479,7 @@ class TtsRepository(
     courseId: String? = null
   ): Boolean = withContext(Dispatchers.IO) {
     if (userId.isBlank()) return@withContext false
-    if (_currentUser.value?.role == "ADMIN") return@withContext true
+    if (isAdminRole(_currentUser.value?.role)) return@withContext true
     val itemDownloaded = prefDao.getPreference("dl_${userId}_${resourceType}_${resourceId}") == "true"
     if (itemDownloaded) return@withContext true
     if (courseId != null && courseId.isNotBlank()) {

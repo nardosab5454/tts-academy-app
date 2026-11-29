@@ -176,7 +176,8 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
   val snackbarHostState = remember { SnackbarHostState() }
 
   // Access verified through server account status
-  val isUnlocked = currentUser?.role == "ADMIN" || currentUser?.isPremium == true
+  val isAdminUser = currentUser?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN")
+  val isUnlocked = isAdminUser || currentUser?.isPremium == true
   var showUnlockDialog by remember { mutableStateOf(false) }
   var pendingUnlockAction by remember { mutableStateOf<(() -> Unit)?>(null) }
   var pendingTargetTitle by remember { mutableStateOf<String?>(null) }
@@ -209,7 +210,7 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
       action()
     } else {
       // Offline mode: allowed if downloaded, if user is admin, or if general screen transition
-      if (isDownloaded || currentUser?.role == "ADMIN" || resourceType == "GENERAL") {
+      if (isDownloaded || isAdminUser || resourceType == "GENERAL") {
         action()
       } else {
         viewModel.showMessage("'$targetTitle' has not been downloaded for offline study yet. Please connect to the internet to download it.")
@@ -662,13 +663,15 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
 
         Screen.ADMIN_PORTAL -> {
           val adminClaimState = rememberAdminClaimState()
-          if (adminClaimState.hasAdminClaim || currentUser?.role == "ADMIN") {
+          val hasAdminAccess = adminClaimState.hasAdminClaim || isAdminUser
+          if (hasAdminAccess) {
             LaunchedEffect(Unit) {
               if (cloudAdminDiagnostic == null) {
                 viewModel.refreshAdminSession(showStatus = false)
               }
             }
             AdminPortalScreen(
+              isAdminAccount = hasAdminAccess,
               courses = allCourses,
               allUsers = allUsers,
               announcements = allAdminAnnouncements,

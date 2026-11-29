@@ -8,4 +8,5 @@
     <string name="admin_claim_refreshing_button">Checking…</string>
     <string name="admin_claim_warning_icon_desc">Administrator claim warning</string>
     <string name="admin_claim_refresh_icon_desc">Refresh Firebase Auth token claims</string>
+    <string name="admin_claim_dismiss_icon_desc">Dismiss custom claim notice</string>
 </resources>

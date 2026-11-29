@@ -185,7 +185,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           )
           loadUserData(uid)
           val report = repository.syncFromCloudNow()
-          if (profile.role == "ADMIN") {
+          if (repository.isAdminRole(profile.role)) {
             _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess()
           } else {
             _cloudAdminDiagnostic.value = null
@@ -636,10 +636,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun updateUserRole(userId: String, newRole: String) {
-    if (currentUser.value?.role != "ADMIN" || !hasFirebaseCloudSession()) {
-      val msg = "Google Administrator session required to update user roles."
-      _lastAdminError.value = msg
-      showMessage(msg)
+    validateAdminCloudSession()?.let { err ->
+      _lastAdminError.value = err
       return
     }
     viewModelScope.launch {
@@ -648,10 +646,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lastAdminError.value = null
         showMessage("User role updated to $newRole.")
       }.onFailure { err ->
-        refreshDiagnosticOnAdminError()
         val msg = err.message ?: "Failed to update user role."
         _lastAdminError.value = msg
         showMessage("Failed to update user role: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -667,10 +665,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun createAdmin(name: String, email: String, password: String, department: String) {
-    if (currentUser.value?.role != "ADMIN" || !hasFirebaseCloudSession()) {
-      val msg = "Google Administrator session required to add administrators."
-      _lastAdminError.value = msg
-      showMessage(msg)
+    validateAdminCloudSession()?.let { err ->
+      _lastAdminError.value = err
       return
     }
     viewModelScope.launch {
@@ -679,19 +675,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lastAdminError.value = null
         showMessage("Admin privileges granted for ${admin.email}.")
       }.onFailure { err ->
-        refreshDiagnosticOnAdminError()
         val msg = err.message ?: "Failed to add administrator."
         _lastAdminError.value = msg
         showMessage("Failed to add administrator: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
 
   fun promoteUserByEmail(email: String) {
-    if (currentUser.value?.role != "ADMIN" || !hasFirebaseCloudSession()) {
-      val msg = "Google Administrator session required to promote users."
-      _lastAdminError.value = msg
-      showMessage(msg)
+    validateAdminCloudSession()?.let { err ->
+      _lastAdminError.value = err
       return
     }
     viewModelScope.launch {
@@ -700,10 +694,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lastAdminError.value = null
         showMessage("Granted full administrator privileges to ${user.name} (${user.email}).")
       }.onFailure { err ->
-        refreshDiagnosticOnAdminError()
         val msg = err.message ?: "Could not promote user."
         _lastAdminError.value = msg
         showMessage("Could not promote user: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -997,11 +991,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(newCode.code)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to generate access code."
         _lastAdminError.value = msg
         showMessage("Failed to generate access code: $msg")
         onResult("")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1017,20 +1011,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(newCode)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to generate access code."
         _lastAdminError.value = msg
         showMessage("Failed to generate access code: $msg")
         onResult(null)
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
 
   fun deleteAccessCode(code: String) {
-    if (currentUser.value?.role != "ADMIN" || !hasFirebaseCloudSession()) {
-      val msg = "Google Administrator session required to delete access codes."
-      _lastAdminError.value = msg
-      showMessage(msg)
+    validateAdminCloudSession()?.let { err ->
+      _lastAdminError.value = err
       return
     }
     viewModelScope.launch {
@@ -1040,10 +1032,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Removed access code $code.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to remove access code."
         _lastAdminError.value = msg
         showMessage("Failed to remove access code: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1120,7 +1112,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun isDownloaded(resourceType: String, resourceId: String, courseId: String? = null): Boolean {
-    if (currentUser.value?.role == "ADMIN") return true
+    if (repository.isAdminRole(currentUser.value?.role)) return true
     val uid = currentUser.value?.id ?: return false
     val keys = _downloadedKeys.value
     if ("dl_${uid}_${resourceType}_${resourceId}" in keys) return true
@@ -1530,8 +1522,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       showMessage(msg)
       return msg
     }
-    val isAuthorizedAdmin = currentUser.value?.role == "ADMIN" ||
-      repository.isSystemAdminEmail(fbUser.email ?: "")
+    val diag = _cloudAdminDiagnostic.value
+    val isAuthorizedAdmin = repository.isAdminRole(currentUser.value?.role) ||
+      repository.isSystemAdminEmail(fbUser.email ?: "") ||
+      diag?.hasAdminClaim == true ||
+      diag?.hasWriteReadyAuth == true
     if (!isAuthorizedAdmin) {
       val msg = "Unauthorized: Administrator permissions required."
       showMessage(msg)
@@ -1565,11 +1560,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(true, null)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to save course."
         _lastAdminError.value = msg
         showMessage("Failed to save course: $msg")
         onResult(false, msg)
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1583,10 +1578,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Course removed from central database.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to delete course."
         _lastAdminError.value = msg
         showMessage("Failed to delete course: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1605,11 +1600,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(true, null)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to save section."
         _lastAdminError.value = msg
         showMessage("Failed to save section: $msg")
         onResult(false, msg)
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1623,10 +1618,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Section removed from central database.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to delete section."
         _lastAdminError.value = msg
         showMessage("Failed to delete section: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1645,11 +1640,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(true, null)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to save question."
         _lastAdminError.value = msg
         showMessage("Failed to save question: $msg")
         onResult(false, msg)
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1663,10 +1658,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Question deleted from central database.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to delete question."
         _lastAdminError.value = msg
         showMessage("Failed to delete question: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1685,11 +1680,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(true, null)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to save note."
         _lastAdminError.value = msg
         showMessage("Failed to save note: $msg")
         onResult(false, msg)
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1703,10 +1698,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Note deleted from central database.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to delete note."
         _lastAdminError.value = msg
         showMessage("Failed to delete note: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1725,11 +1720,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(true, null)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to publish past exam."
         _lastAdminError.value = msg
         showMessage("Failed to publish past exam: $msg")
         onResult(false, msg)
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1743,10 +1738,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Past exam removed from central database.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to delete past exam."
         _lastAdminError.value = msg
         showMessage("Failed to delete past exam: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1783,11 +1778,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onResult(true, null)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to broadcast announcement."
         _lastAdminError.value = msg
         showMessage("Failed to broadcast announcement: $msg")
         onResult(false, msg)
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1806,10 +1801,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Announcement removed from central cloud database.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to remove announcement."
         _lastAdminError.value = msg
         showMessage("Failed to remove announcement: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
@@ -1824,10 +1819,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Curriculum verified and synced from central cloud database without overwriting existing courses.")
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        refreshDiagnosticOnAdminError()
         val msg = e.localizedMessage ?: e.message ?: "Failed to verify curriculum database."
         _lastAdminError.value = msg
         showMessage("Failed to verify curriculum: $msg")
+        launch { refreshDiagnosticOnAdminError() }
       }
     }
   }

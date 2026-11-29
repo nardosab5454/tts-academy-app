@@ -43,6 +43,7 @@ service cloud.firestore {
 
     function isInvitedAdmin() {
       return hasVerifiedEmail() &&
+        isValidEmailDocId(request.auth.token.email.trim().lower()) &&
         exists(/databases/$(database)/documents/admin_invites/$(request.auth.token.email.trim().lower()));
     }
 
@@ -57,10 +58,10 @@ service cloud.firestore {
     function isAdmin() {
       return hasAdminRoleClaim() ||
         isBootstrappedAdmin() ||
-        isInvitedAdmin() ||
         (isSignedIn() &&
          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         hasAdminRole(get(/databases/$(database)/documents/users/$(request.auth.uid))));
+         hasAdminRole(get(/databases/$(database)/documents/users/$(request.auth.uid)))) ||
+        isInvitedAdmin();
     }
 
     function isValidId(id) {

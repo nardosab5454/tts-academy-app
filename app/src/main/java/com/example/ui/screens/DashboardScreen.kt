@@ -321,7 +321,7 @@ fun DashboardScreen(
     item {
       AdminClaimGuard(
         mode = AdminClaimGuardMode.HIDE_CONTROLS,
-        allowFallbackAdminAccess = user?.role == "ADMIN"
+        allowFallbackAdminAccess = user?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN")
       ) {
         Card(
           shape = RoundedCornerShape(18.dp),

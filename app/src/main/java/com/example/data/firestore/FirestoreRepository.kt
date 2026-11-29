@@ -107,6 +107,19 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     return clean == "spikenarrd@gmail.com" || clean == "abebewottee@gmail.com"
   }
 
+  private fun isAdminRole(role: String?): Boolean {
+    val clean = role?.trim()?.uppercase()
+    return clean == "ADMIN" || clean == "SUPER_ADMIN"
+  }
+
+  private fun normalizeRole(role: String?): String {
+    return when (role?.trim()?.uppercase()) {
+      "SUPER_ADMIN" -> "SUPER_ADMIN"
+      "ADMIN" -> "ADMIN"
+      else -> "STUDENT"
+    }
+  }
+
   private fun hasAdminCustomClaim(claims: Map<String, Any>): Boolean {
     val roleClaim = (claims["role"] as? String)?.trim()?.lowercase()
     val adminFlag = claims["admin"] as? Boolean
@@ -340,8 +353,9 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     val existingName = snapshot?.getString("name")?.trim()?.takeIf { it.isNotBlank() }
     val resolvedName = (existingName ?: fallbackName.trim().ifBlank { "TTS Student" }).take(100)
 
-    val normalizedRole = if (role.equals("ADMIN", ignoreCase = true)) "ADMIN" else "STUDENT"
-    val defaultCode = if (normalizedRole == "ADMIN") "ADM-" + uid.take(6).uppercase() else "STU-" + uid.take(6).uppercase()
+    val normalizedRole = normalizeRole(role)
+    val isAdmin = isAdminRole(normalizedRole)
+    val defaultCode = if (isAdmin) "ADM-" + uid.take(6).uppercase() else "STU-" + uid.take(6).uppercase()
 
     val resolvedDepartment = (overrideDepartment ?: snapshot?.getString("department") ?: fallbackDepartment)
       .trim()
@@ -379,7 +393,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       "role" to normalizedRole,
       "department" to resolvedDepartment,
       "studentId" to resolvedStudentId,
-      "isPremium" to (isPremium || normalizedRole == "ADMIN"),
+      "isPremium" to (isPremium || isAdmin),
       "activationCode" to resolvedActivationCode,
       "questionsAnsweredCount" to resolvedQCount,
       "correctAnswersCount" to resolvedCCount,
@@ -570,14 +584,20 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       val isEmailVerified = isCurrentUserEmailVerified(currentFbUser)
       val isVerifiedBootstrapped = isBootstrappedAdminEmail(cleanEmail) && (currentFbUser == null || isEmailVerified)
       val isInvited = if (!isVerifiedBootstrapped && !hasClaimAdmin) isEmailInvitedAdmin(cleanEmail) else false
-      val shouldBeAdmin = hasClaimAdmin || isVerifiedBootstrapped || isInvited || role.equals("ADMIN", ignoreCase = true)
+      val shouldBeAdmin = hasClaimAdmin || isVerifiedBootstrapped || isInvited || isAdminRole(role)
 
       if (snapshot.exists()) {
         val existingProfile = snapshot.toFirestoreUserProfile()
         val existingCreatedAt = snapshot.get("createdAt") as? Timestamp
         val hasLegacyUnknownFields = snapshot.data?.keys?.any { it !in ALLOWED_USER_PROFILE_KEYS } == true
-        val effectiveRole = if (shouldBeAdmin || existingProfile.role.equals("ADMIN", ignoreCase = true)) "ADMIN" else "STUDENT"
-        val effectivePremium = existingProfile.isPremium || effectiveRole == "ADMIN"
+        val existingIsAdmin = isAdminRole(existingProfile.role)
+        val effectiveRole = when {
+          existingProfile.role.trim().equals("SUPER_ADMIN", ignoreCase = true) -> "SUPER_ADMIN"
+          shouldBeAdmin || existingIsAdmin -> "ADMIN"
+          else -> "STUDENT"
+        }
+        val effectiveIsAdmin = isAdminRole(effectiveRole)
+        val effectivePremium = existingProfile.isPremium || effectiveIsAdmin
         val missingRequiredFields =
           snapshot.getString("userId").isNullOrBlank() ||
           snapshot.getString("email").isNullOrBlank() ||
@@ -586,8 +606,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
           snapshot.getBoolean("isPremium") == null ||
           existingCreatedAt == null
 
-        val needsRolePromotion = effectiveRole == "ADMIN" &&
-          (!existingProfile.role.equals("ADMIN", ignoreCase = true) || !existingProfile.isPremium)
+        val needsRolePromotion = effectiveIsAdmin && (!existingIsAdmin || !existingProfile.isPremium)
 
         if (needsRolePromotion || missingRequiredFields || hasLegacyUnknownFields) {
           val cleanPayload = buildCleanUserPayload(
@@ -656,14 +675,14 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     val docRef = db.collection("users").document(uid)
     try {
       val snapshot = fetchServerFirstSnapshot(docRef)
-      val normalizedRole = if (user.role.equals("ADMIN", ignoreCase = true)) "ADMIN" else "STUDENT"
+      val normalizedRole = normalizeRole(user.role)
       val payload = buildCleanUserPayload(
         snapshot = snapshot,
         uid = uid,
         fallbackEmail = user.email,
         fallbackName = user.name,
         role = normalizedRole,
-        isPremium = user.isPremium || normalizedRole == "ADMIN",
+        isPremium = user.isPremium || isAdminRole(normalizedRole),
         fallbackDepartment = user.department,
         overrideDepartment = user.department.trim().take(150),
         overrideStudentId = user.studentId.trim().take(50),
@@ -725,13 +744,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   suspend fun updateUserRole(userId: String, newRole: String): Result<Unit> {
     val docRef = db.collection("users").document(userId)
     return executeAdminWrite(OperationType.UPDATE, docRef.path) {
-      val normalizedRole = if (newRole.equals("ADMIN", ignoreCase = true)) "ADMIN" else "STUDENT"
+      val normalizedRole = normalizeRole(newRole)
       val snapshot = docRef.get(Source.SERVER).await()
       if (!snapshot.exists()) {
         throw IllegalStateException("User profile '$userId' does not exist in cloud database yet.")
       }
       val hasActivePass = !snapshot.getString("activationCode").isNullOrBlank()
-      val effectivePremium = normalizedRole == "ADMIN" || hasActivePass
+      val effectivePremium = isAdminRole(normalizedRole) || hasActivePass
       val cleanPayload = buildCleanUserPayload(
         snapshot = snapshot,
         uid = userId,
@@ -887,7 +906,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     awaitClose { registration.remove() }
   }
 
-  suspend fun saveCourse(course: CourseEntity): Result<Unit> {
+  suspend fun saveCourse(course: CourseEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(course.id, "C")
     val docRef = db.collection("courses").document(docId)
     return executeAdminWrite(OperationType.WRITE, docRef.path) {
@@ -903,7 +922,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         "isPublished" to course.isPublished,
         "orderIndex" to course.orderIndex.toLong().coerceIn(0L, 10_000L)
       )
-      prepareTimestamps(docRef, payload)
+      prepareTimestamps(docRef, payload, isNewDocument = isNewDocument)
       docRef.set(payload).await()
       Unit
     }
@@ -969,7 +988,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     awaitClose { registration.remove() }
   }
 
-  suspend fun saveTopic(topic: TopicEntity): Result<Unit> {
+  suspend fun saveTopic(topic: TopicEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(topic.id, "T")
     val docRef = db.collection("topics").document(docId)
     return executeAdminWrite(OperationType.WRITE, docRef.path) {
@@ -980,7 +999,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         "description" to topic.description.trim().take(2000),
         "orderIndex" to topic.orderIndex.toLong().coerceIn(0L, 10_000L)
       )
-      prepareTimestamps(docRef, payload)
+      prepareTimestamps(docRef, payload, isNewDocument = isNewDocument)
       docRef.set(payload).await()
       Unit
     }
@@ -1012,7 +1031,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     awaitClose { registration.remove() }
   }
 
-  suspend fun saveQuestion(q: QuestionEntity): Result<Unit> {
+  suspend fun saveQuestion(q: QuestionEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(q.id, "Q")
     val docRef = db.collection("questions").document(docId)
     return executeAdminWrite(OperationType.WRITE, docRef.path) {
@@ -1039,7 +1058,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         "isVerified" to q.isVerified,
         "isPublished" to q.isPublished
       )
-      prepareTimestamps(docRef, payload)
+      prepareTimestamps(docRef, payload, isNewDocument = isNewDocument)
       docRef.set(payload).await()
       Unit
     }
@@ -1071,7 +1090,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     awaitClose { registration.remove() }
   }
 
-  suspend fun saveNote(note: NoteEntity): Result<Unit> {
+  suspend fun saveNote(note: NoteEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(note.id, "NOTE")
     val docRef = db.collection("notes").document(docId)
     return executeAdminWrite(OperationType.WRITE, docRef.path) {
@@ -1088,7 +1107,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         "content" to safeMarkdown,
         "isPublished" to note.isPublished
       )
-      prepareTimestamps(docRef, payload)
+      prepareTimestamps(docRef, payload, isNewDocument = isNewDocument)
       docRef.set(payload).await()
       Unit
     }
@@ -1120,7 +1139,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     awaitClose { registration.remove() }
   }
 
-  suspend fun savePastExam(exam: PastExamEntity): Result<Unit> {
+  suspend fun savePastExam(exam: PastExamEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(exam.id, "EXAM")
     val docRef = db.collection("past_exams").document(docId)
     return executeAdminWrite(OperationType.WRITE, docRef.path) {
@@ -1140,7 +1159,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         "documentSummary" to exam.documentSummary.trim().take(5000),
         "isPublished" to exam.isPublished
       )
-      prepareTimestamps(docRef, payload)
+      prepareTimestamps(docRef, payload, isNewDocument = isNewDocument)
       docRef.set(payload).await()
       Unit
     }
