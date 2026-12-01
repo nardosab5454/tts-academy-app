@@ -674,8 +674,12 @@ class TtsRepository(
   }
 
   suspend fun setUserRole(userId: String, newRole: String): Result<Unit> = withContext(Dispatchers.IO) {
-    val isAdmin = newRole.equals("ADMIN", ignoreCase = true)
-    val normalizedRole = if (isAdmin) "ADMIN" else "STUDENT"
+    val isAdmin = isAdminRole(newRole)
+    val normalizedRole = when (newRole.trim().uppercase()) {
+      "SUPER_ADMIN" -> "SUPER_ADMIN"
+      "ADMIN" -> "ADMIN"
+      else -> "STUDENT"
+    }
     val user = userDao.getUserById(userId)
     val updated = if (user != null) {
       user.copy(role = normalizedRole, isPremium = if (isAdmin) true else user.isPremium)
