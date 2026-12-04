@@ -248,20 +248,26 @@ object ExamPdfGenerator {
       drawFooter(pageNumber)
       pdfDocument.finishPage(page)
 
-      // Save PDF file to accessible app storage
-      val safeTitle = exam.title.replace(Regex("[^a-zA-Z0-9_]"), "_").take(30)
-      val fileName = "TTS_Academy_${safeTitle}_${exam.academicYear.replace("/", "-")}.pdf"
+      // Save PDF file to strictly confined downloads directory
+      val safeTitle = exam.title.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(30).ifBlank { "Exam" }
+      val safeYear = exam.academicYear.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(20).ifBlank { "Paper" }
+      val fileName = "TTS_Academy_${safeTitle}_${safeYear}.pdf"
 
-      val targetDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        ?: File(context.filesDir, "downloads").apply { mkdirs() }
+      val targetDir = (context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        ?: File(context.filesDir, "downloads")).apply { mkdirs() }
 
+      val canonicalBase = targetDir.canonicalPath
       val pdfFile = File(targetDir, fileName)
+      if (!pdfFile.canonicalPath.startsWith(canonicalBase + File.separator)) {
+        pdfDocument.close()
+        throw SecurityException("Invalid PDF output path.")
+      }
       FileOutputStream(pdfFile).use { out ->
         pdfDocument.writeTo(out)
       }
       pdfDocument.close()
 
-      Log.i(TAG, "Successfully generated PDF file: ${pdfFile.absolutePath} (${pdfFile.length()} bytes)")
+      Log.i(TAG, "Generated exam PDF (${pdfFile.length()} bytes)")
       Result.success(pdfFile)
     } catch (e: Exception) {
       Log.e(TAG, "Failed to generate exam PDF", e)

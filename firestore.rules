@@ -41,6 +41,13 @@ service cloud.firestore {
         request.auth.token.email.trim().lower() in ['spikenarrd@gmail.com', 'abebewottee@gmail.com'];
     }
 
+    function isProtectedBootstrappedUserDoc(docData) {
+      return docData != null &&
+        'email' in docData &&
+        docData.email is string &&
+        docData.email.trim().lower() in ['spikenarrd@gmail.com', 'abebewottee@gmail.com'];
+    }
+
     function isInvitedAdmin() {
       return hasVerifiedEmail() &&
         isValidEmailDocId(request.auth.token.email.trim().lower()) &&
@@ -326,7 +333,11 @@ service cloud.firestore {
           (isOwner(userId) &&
            incoming().role == 'STUDENT' &&
            incoming().isPremium == false &&
-           (!('activationCode' in incoming()) || incoming().activationCode == '')) ||
+           (!('activationCode' in incoming()) || incoming().activationCode == '') &&
+           (!('email' in request.auth.token) ||
+            !(request.auth.token.email is string) ||
+            request.auth.token.email.size() <= 3 ||
+            incoming().email.trim().lower() == request.auth.token.email.trim().lower())) ||
           isAdmin()
         );
       allow update: if isSignedIn() &&
@@ -351,9 +362,20 @@ service cloud.firestore {
               getAfter(/databases/$(database)/documents/access_codes/$(incoming().activationCode)).data.isRedeemed == true &&
               getAfter(/databases/$(database)/documents/access_codes/$(incoming().activationCode)).data.redeemedByUserId == request.auth.uid)
            )) ||
-          isAdmin()
+          (isAdmin() &&
+           (!isProtectedBootstrappedUserDoc(existing()) ||
+            isBootstrappedAdmin() ||
+            hasAdminRoleClaim() ||
+            (incoming().role in ['ADMIN', 'SUPER_ADMIN'] &&
+             incoming().email.trim().lower() == existing().email.trim().lower())))
         );
-      allow delete: if isSignedIn() && isValidId(userId) && isAdmin();
+      allow delete: if isSignedIn() &&
+        isValidId(userId) &&
+        isAdmin() &&
+        request.auth.uid != userId &&
+        (!isProtectedBootstrappedUserDoc(existing()) ||
+         isBootstrappedAdmin() ||
+         hasAdminRoleClaim());
 
       // Quiz attempts subcollection
       match /quiz_attempts/{attemptId} {
@@ -480,6 +502,14 @@ service cloud.firestore {
            existing().expiresAt > request.time &&
            incoming().isRedeemed == true &&
            incoming().redeemedByUserId == request.auth.uid &&
+           (!('email' in request.auth.token) ||
+            !(request.auth.token.email is string) ||
+            request.auth.token.email.size() <= 3 ||
+            (incoming().redeemedByEmail is string &&
+             incoming().redeemedByEmail.trim().lower() == request.auth.token.email.trim().lower())) &&
+           existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+           getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.activationCode == code &&
+           getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.isPremium == true &&
            incoming().expiresAt == existing().expiresAt &&
            incoming().createdByAdminId == existing().createdByAdminId &&
            incoming().note == existing().note &&

@@ -51,12 +51,11 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `verify admin account seed credentials`() {
+  fun `verify no hardcoded user credentials or static access codes are seeded`() {
     val users = SeedData.getDefaultUsers()
-    val admin = users.find { it.email == "spikenarrd@gmail.com" }
-    assertNotNull("Admin spikenarrd@gmail.com must exist", admin)
-    assertEquals("ADMIN", admin?.role)
-    assertEquals("Spike@6776", admin?.password)
+    assertTrue("No hardcoded default user accounts should be bundled in SeedData", users.isEmpty())
+    val codes = SeedData.getAccessCodes()
+    assertTrue("No static starter access codes should be bundled in SeedData", codes.isEmpty())
   }
 
   @Test
@@ -141,7 +140,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `verify login and access code require active internet connection`() = kotlinx.coroutines.runBlocking {
+  fun `verify access code redemption requires internet and role updates require admin session`() = kotlinx.coroutines.runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.AppDatabase::class.java)
       .allowMainThreadQueries()
@@ -150,11 +149,9 @@ class ExampleRobolectricTest {
     val repo = com.example.data.repository.TtsRepository(db)
     repo.initialize()
 
-    // Offline login should fail with explicit internet requirement message
-    val loginRes = repo.login("student@ttsacademy.edu", "student123")
-    assertTrue("Login while offline must fail", loginRes.isFailure)
-    assertTrue("Error message must state internet is required",
-      loginRes.exceptionOrNull()?.message?.contains("internet", ignoreCase = true) == true)
+    // Role change without an authenticated Firebase Admin session must fail
+    val roleRes = repo.setUserRole("stu_1", "ADMIN")
+    assertTrue("Role change without Firebase Admin session must fail", roleRes.isFailure)
 
     // Offline code redemption must fail
     val redeemRes = repo.redeemAccessCode("stu_1", "stu_1@tts.edu", "739104")

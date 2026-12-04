@@ -38,7 +38,7 @@ data class FirestoreUserProfile(
       id = cleanId,
       name = name.ifBlank { "TTS Student" },
       email = email,
-      password = passwordHash.ifBlank { "student123" },
+      password = "",
       studentId = studentId.ifBlank { "STU-${cleanId.take(4).uppercase()}" },
       department = department.ifBlank { "General Freshman Studies" },
       role = role.ifBlank { "STUDENT" },

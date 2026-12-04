@@ -1182,6 +1182,177 @@ test("Custom claim 'admin' role (role: 'admin' and admin: true) explicitly grant
   );
 });
 
+test("Hardened boundaries: blocks email spoofing on user create, protects primary admins from demotion/deletion, blocks self-delete, and prevents access-code burning/forgery", async () => {
+  const spikeDb = verifiedAdminContext("spike_primary_uid", "spikenarrd@gmail.com").firestore();
+  const abebeDb = verifiedAdminContext("abebe_primary_uid", "abebewottee@gmail.com").firestore();
+  const createdAt = new Date(Date.now() - 5000);
+
+  // Seed primary admin profile and an invited secondary admin
+  await assertSucceeds(
+    abebeDb.collection("users").doc("abebe_primary_uid").set({
+      userId: "abebe_primary_uid",
+      email: "abebewottee@gmail.com",
+      name: "Abebe Primary Admin",
+      role: "ADMIN",
+      department: "Academic Affairs",
+      isPremium: true,
+      activationCode: "",
+      createdAt,
+      updatedAt: createdAt,
+    })
+  );
+  await assertSucceeds(
+    abebeDb.collection("admin_invites").doc("secondary@ttsacademy.edu").set({
+      email: "secondary@ttsacademy.edu",
+      department: "Engineering",
+      invitedBy: "abebe_primary_uid",
+      createdAt,
+      updatedAt: createdAt,
+    })
+  );
+  const secondaryAdminDb = verifiedAdminContext("secondary_admin_uid", "secondary@ttsacademy.edu").firestore();
+  await assertSucceeds(
+    secondaryAdminDb.collection("users").doc("secondary_admin_uid").set({
+      userId: "secondary_admin_uid",
+      email: "secondary@ttsacademy.edu",
+      name: "Secondary Admin",
+      role: "ADMIN",
+      department: "Engineering",
+      isPremium: true,
+      activationCode: "",
+      createdAt,
+      updatedAt: createdAt,
+    })
+  );
+
+  // 1. Student cannot spoof another email (e.g., bootstrapped admin email) when creating own profile
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@ttsacademy.edu",
+    email_verified: true,
+  }).firestore();
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "abebewottee@gmail.com",
+      name: "Spoofer Alice",
+      role: "STUDENT",
+      isPremium: false,
+      activationCode: "",
+      createdAt: new Date(),
+    })
+  );
+
+  // Valid matching email succeeds
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "alice@ttsacademy.edu",
+      name: "Alice Student",
+      role: "STUDENT",
+      isPremium: false,
+      activationCode: "",
+      createdAt: new Date(),
+    })
+  );
+
+  // 2. Secondary/invited admin CANNOT demote primary bootstrapped admin or swap their email
+  await assertFails(
+    secondaryAdminDb.collection("users").doc("abebe_primary_uid").update({
+      role: "STUDENT",
+      updatedAt: new Date(),
+    })
+  );
+  await assertFails(
+    secondaryAdminDb.collection("users").doc("abebe_primary_uid").update({
+      email: "hijacked@evil.com",
+      updatedAt: new Date(),
+    })
+  );
+
+  // 3. Secondary/invited admin CANNOT delete primary bootstrapped admin, and NO admin can self-delete
+  await assertFails(
+    secondaryAdminDb.collection("users").doc("abebe_primary_uid").delete()
+  );
+  await assertFails(
+    secondaryAdminDb.collection("users").doc("secondary_admin_uid").delete()
+  );
+  await assertFails(
+    abebeDb.collection("users").doc("abebe_primary_uid").delete()
+  );
+
+  // Primary bootstrapped admin CAN delete a non-primary admin user profile
+  await assertSucceeds(
+    spikeDb.collection("users").doc("secondary_admin_uid").delete()
+  );
+
+  // 4. Student cannot burn an access code outside an atomic user-activation transaction or forge redeemedByEmail
+  const future = new Date(Date.now() + 60 * 60 * 1000);
+  await assertSucceeds(
+    abebeDb.collection("access_codes").doc("SAFE99").set({
+      code: "SAFE99",
+      createdByAdminId: "abebe_primary_uid",
+      isRedeemed: false,
+      redeemedByUserId: "",
+      redeemedByEmail: "",
+      note: "Protected Pass",
+      createdAt,
+      expiresAt: future,
+    })
+  );
+
+  // Standalone access-code burn without updating own user profile is DENIED
+  await assertFails(
+    aliceDb.collection("access_codes").doc("SAFE99").update({
+      isRedeemed: true,
+      redeemedByUserId: ALICE_UID,
+      redeemedByEmail: "alice@ttsacademy.edu",
+      redeemedAt: new Date(),
+    })
+  );
+
+  // Atomic transaction with forged redeemedByEmail is DENIED
+  await assertFails(
+    aliceDb.runTransaction(async (tx) => {
+      const codeRef = aliceDb.collection("access_codes").doc("SAFE99");
+      const userRef = aliceDb.collection("users").doc(ALICE_UID);
+      await tx.get(codeRef);
+      await tx.get(userRef);
+      tx.update(codeRef, {
+        isRedeemed: true,
+        redeemedByUserId: ALICE_UID,
+        redeemedByEmail: "forged@victim.edu",
+        redeemedAt: new Date(),
+      });
+      tx.update(userRef, {
+        isPremium: true,
+        activationCode: "SAFE99",
+        updatedAt: new Date(),
+      });
+    })
+  );
+
+  // Legitimate atomic transaction with matching email SUCCEEDS
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const codeRef = aliceDb.collection("access_codes").doc("SAFE99");
+      const userRef = aliceDb.collection("users").doc(ALICE_UID);
+      await tx.get(codeRef);
+      await tx.get(userRef);
+      tx.update(codeRef, {
+        isRedeemed: true,
+        redeemedByUserId: ALICE_UID,
+        redeemedByEmail: "alice@ttsacademy.edu",
+        redeemedAt: new Date(),
+      });
+      tx.update(userRef, {
+        isPremium: true,
+        activationCode: "SAFE99",
+        updatedAt: new Date(),
+      });
+    })
+  );
+});
+
 
 
 

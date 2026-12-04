@@ -745,9 +745,17 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     val docRef = db.collection("users").document(userId)
     return executeAdminWrite(OperationType.UPDATE, docRef.path) {
       val normalizedRole = normalizeRole(newRole)
+      val callerUid = auth.currentUser?.uid
+      if (!callerUid.isNullOrBlank() && callerUid == userId && !isAdminRole(normalizedRole)) {
+        throw IllegalStateException("You cannot remove your own administrator access.")
+      }
       val snapshot = docRef.get(Source.SERVER).await()
       if (!snapshot.exists()) {
         throw IllegalStateException("User profile '$userId' does not exist in cloud database yet.")
+      }
+      val targetEmail = snapshot.getString("email").orEmpty()
+      if (isBootstrappedAdminEmail(targetEmail) && !isAdminRole(normalizedRole)) {
+        throw IllegalStateException("Primary system administrator accounts are protected and cannot be demoted.")
       }
       val hasActivePass = !snapshot.getString("activationCode").isNullOrBlank()
       val effectivePremium = isAdminRole(normalizedRole) || hasActivePass
@@ -824,6 +832,23 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     } catch (_: Exception) {
       false
     }
+  }
+
+  fun observeUserProfile(userId: String): Flow<FirestoreUserProfile?> = callbackFlow {
+    val docRef = db.collection("users").document(userId)
+    val registration = docRef.addSnapshotListener { snapshot, error ->
+      if (error != null) {
+        handleFirestoreError(error, OperationType.GET, docRef.path)
+        close(error)
+        return@addSnapshotListener
+      }
+      if (snapshot != null && snapshot.exists()) {
+        trySend(snapshot.toFirestoreUserProfile())
+      } else {
+        trySend(null)
+      }
+    }
+    awaitClose { registration.remove() }
   }
 
   fun observeAllUsers(): Flow<List<FirestoreUserProfile>> = callbackFlow {
@@ -1249,10 +1274,11 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
           throw IllegalStateException("Student cloud profile not initialized. Please try again.")
         }
 
+        val effectiveEmail = (auth.currentUser?.email ?: userEmail).trim().take(150)
         val codeUpdates = hashMapOf<String, Any>(
           "isRedeemed" to true,
           "redeemedByUserId" to effectiveUid,
-          "redeemedByEmail" to userEmail,
+          "redeemedByEmail" to effectiveEmail,
           "redeemedAt" to FieldValue.serverTimestamp()
         )
         transaction.update(codeDocRef, codeUpdates)

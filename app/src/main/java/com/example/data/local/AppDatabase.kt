@@ -121,7 +121,7 @@ abstract class AppDatabase : RoomDatabase() {
 
       val userCols = getExistingColumns(db, "users")
       if (userCols.isNotEmpty()) {
-        addColumnIfMissing(db, "users", userCols, "password", "TEXT NOT NULL DEFAULT 'student123'")
+        addColumnIfMissing(db, "users", userCols, "password", "TEXT NOT NULL DEFAULT ''")
         addColumnIfMissing(db, "users", userCols, "studyGoalMinutesPerDay", "INTEGER NOT NULL DEFAULT 45")
         addColumnIfMissing(db, "users", userCols, "isPremium", "INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(db, "users", userCols, "activationCode", "TEXT")

@@ -11,42 +11,7 @@ import com.example.data.local.model.UserEntity
 
 object SeedData {
 
-  fun getDefaultUsers(): List<UserEntity> = listOf(
-    UserEntity(
-      id = "admin_1",
-      name = "System Administrator",
-      email = "spikenarrd@gmail.com",
-      password = "Spike@6776",
-      studentId = "SYS-ADMIN-01",
-      department = "Academic Affairs",
-      role = "ADMIN",
-      avatarUrl = "avatar_admin",
-      streakDays = 12,
-      lastStudyDate = "2026-10-12",
-      questionsAnsweredCount = 0,
-      correctAnswersCount = 0,
-      isNotificationsEnabled = true,
-      studyGoalMinutesPerDay = 30,
-      isPremium = true
-    ),
-    UserEntity(
-      id = "admin_abebe",
-      name = "Abebe Wotte (Admin)",
-      email = "abebewottee@gmail.com",
-      password = "Admin@123",
-      studentId = "SYS-ADMIN-02",
-      department = "Academic Affairs",
-      role = "ADMIN",
-      avatarUrl = "avatar_admin",
-      streakDays = 15,
-      lastStudyDate = "2026-10-12",
-      questionsAnsweredCount = 0,
-      correctAnswersCount = 0,
-      isNotificationsEnabled = true,
-      studyGoalMinutesPerDay = 30,
-      isPremium = true
-    )
-  )
+  fun getDefaultUsers(): List<UserEntity> = emptyList()
 
   fun getCourses(): List<CourseEntity> = listOf(
     CourseEntity(
@@ -1209,43 +1174,6 @@ O(1) < O(log n) < O(n) < O(n log n) < O(n²) < O(2^n) < O(n!)
     )
   )
 
-  fun getAccessCodes(): List<AccessCodeEntity> {
-    val now = System.currentTimeMillis()
-    val validWindow = 365L * 24 * 60 * 60 * 1000L
-    return listOf(
-      AccessCodeEntity(
-        code = "789123",
-        createdAt = now,
-        expiresAt = now + validWindow,
-        createdByAdminId = "admin_1",
-        isRedeemed = false,
-        note = "Permanent Starter Key (Calculus & STEM)"
-      ),
-      AccessCodeEntity(
-        code = "892104",
-        createdAt = now,
-        expiresAt = now + validWindow,
-        createdByAdminId = "admin_1",
-        isRedeemed = false,
-        note = "Permanent 6-Digit Numeric Key"
-      ),
-      AccessCodeEntity(
-        code = "654321",
-        createdAt = now,
-        expiresAt = now + validWindow,
-        createdByAdminId = "admin_1",
-        isRedeemed = false,
-        note = "Freshman Scholar Key"
-      ),
-      AccessCodeEntity(
-        code = "991244",
-        createdAt = now,
-        expiresAt = now + validWindow,
-        createdByAdminId = "admin_1",
-        isRedeemed = false,
-        note = "University Student Pass"
-      )
-    )
-  }
+  fun getAccessCodes(): List<AccessCodeEntity> = emptyList()
 }
 

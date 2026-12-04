@@ -29,10 +29,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.security.SecureRandom
 import java.util.UUID
 
 data class WeakTopicSummary(
@@ -96,6 +99,14 @@ class TtsRepository(
   private val _isDeviceUnlocked = MutableStateFlow(false)
   val isDeviceUnlocked: StateFlow<Boolean> = _isDeviceUnlocked.asStateFlow()
 
+  private val secureRandom = SecureRandom()
+
+  private fun currentFirebaseUser(): com.google.firebase.auth.FirebaseUser? = try {
+    FirebaseAuth.getInstance().currentUser
+  } catch (_: Exception) {
+    null
+  }
+
   suspend fun initialize() = withContext(Dispatchers.IO) {
     // Check if initial seed is needed (e.g. fresh installation)
     val courseCount = courseDao.getCount()
@@ -111,59 +122,21 @@ class TtsRepository(
       if (pastExamDao.getCount() == 0) {
         pastExamDao.insertPastExams(SeedData.getPastExams())
       }
-      if (accessCodeDao.getAccessCode("TTS789") == null) {
-        accessCodeDao.insertAccessCodes(SeedData.getAccessCodes())
-      }
     }
 
-    // Purge any legacy mock students from local storage
-    userDao.deleteUserById("student_1")
-    userDao.deleteUserById("student_2")
+    val fbUid = currentFirebaseUser()?.uid
+
+    // Purge any legacy unauthenticated mock/seeded accounts from local storage
+    listOf("student_1", "student_2", "admin_1", "admin_abebe").forEach { legacyId ->
+      if (legacyId != fbUid) {
+        userDao.deleteUserById(legacyId)
+      }
+    }
 
     // Invalidate local device bypass flag so all unlocks strictly rely on server verification
     prefDao.setPreference(UserPreferenceEntity("device_academic_materials_unlocked", "false"))
     _isDeviceUnlocked.value = false
 
-    // Ensure primary administrator account exists in database with requested credentials
-    val existingAdmin = userDao.getUserByEmail("spikenarrd@gmail.com")
-    if (existingAdmin == null) {
-      val adminUser = UserEntity(
-        id = "admin_1",
-        name = "System Administrator",
-        email = "spikenarrd@gmail.com",
-        password = "Spike@6776",
-        studentId = "SYS-ADMIN-01",
-        department = "Academic Affairs",
-        role = "ADMIN",
-        avatarUrl = "avatar_admin",
-        streakDays = 12,
-        isPremium = true
-      )
-      userDao.insertUser(adminUser)
-    } else if (existingAdmin.role != "ADMIN" || existingAdmin.password != "Spike@6776") {
-      userDao.updateUser(existingAdmin.copy(role = "ADMIN", password = "Spike@6776", isPremium = true))
-    }
-
-    val existingAbebe = userDao.getUserByEmail("abebewottee@gmail.com")
-    if (existingAbebe == null) {
-      val abebeUser = UserEntity(
-        id = "admin_abebe",
-        name = "Abebe Wotte (Admin)",
-        email = "abebewottee@gmail.com",
-        password = "Admin@123",
-        studentId = "SYS-ADMIN-02",
-        department = "Academic Affairs",
-        role = "ADMIN",
-        avatarUrl = "avatar_admin",
-        streakDays = 15,
-        isPremium = true
-      )
-      userDao.insertUser(abebeUser)
-    } else if (existingAbebe.role != "ADMIN") {
-      userDao.updateUser(existingAbebe.copy(role = "ADMIN", isPremium = true))
-    }
-
-    val fbUid = FirebaseAuth.getInstance().currentUser?.uid
     val user = if (!fbUid.isNullOrBlank()) userDao.getUserById(fbUid) else null
     val effectiveUser = if (user != null) {
       user.copy(isPremium = isAdminRole(user.role) || user.isPremium)
@@ -262,61 +235,102 @@ class TtsRepository(
     val fs = firestoreRepository ?: return
     val auth = FirebaseAuth.getInstance()
 
-    // Attach auto-recovering Firestore snapshot listeners while signed into Firebase Auth
+    // Attach auto-recovering Firestore snapshot listeners while signed into Firebase Auth.
+    // Key on (uid, isAdmin) so profile stat updates do not tear down active streams, while
+    // server-side role promotions or revocations immediately reconfigure admin listeners.
     scope.launch(Dispatchers.IO) {
-      currentUser.collectLatest { user ->
-        if (user != null && auth.currentUser != null) {
-          coroutineScope {
-            if (isAdminRole(user.role)) {
+      currentUser
+        .map { user -> user?.let { it.id to isAdminRole(it.role) } }
+        .distinctUntilChanged()
+        .collectLatest { sessionKey ->
+          val signedInUid = sessionKey?.first
+          val isAdminSession = sessionKey?.second == true
+          if (signedInUid != null && auth.currentUser != null) {
+            coroutineScope {
+              // Real-time listener for the signed-in user's own profile so server-side role
+              // promotions/revocations and access-pass activations propagate immediately.
               launch {
-                collectWithRetry("users", { fs.observeAllUsers() }) { cloudUsers ->
-                  if (cloudUsers.isNotEmpty()) {
-                    cloudUsers.forEach { profile ->
-                      val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
-                      if (cleanId.isNotBlank()) {
-                        val existing = userDao.getUserById(cleanId)
-                        val isAdmin = isAdminRole(profile.role)
-                        val normalizedRole = when (profile.role.trim().uppercase()) {
-                          "SUPER_ADMIN" -> "SUPER_ADMIN"
-                          "ADMIN" -> "ADMIN"
-                          else -> profile.role.ifBlank { existing?.role ?: "STUDENT" }
-                        }
-                        val isPrem = profile.isPremium || isAdmin
-                        val currentUid = _currentUser.value?.id
-                        if (existing == null) {
-                          val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
-                          userDao.insertUser(entity)
-                          if (currentUid == cleanId) {
-                            _currentUser.value = entity
+                collectWithRetry("self_profile", { fs.observeUserProfile(signedInUid) }) { cloudProfile ->
+                  if (cloudProfile != null) {
+                    val normalizedRole = when (cloudProfile.role.trim().uppercase()) {
+                      "SUPER_ADMIN" -> "SUPER_ADMIN"
+                      "ADMIN" -> "ADMIN"
+                      else -> "STUDENT"
+                    }
+                    val isAdmin = isAdminRole(normalizedRole)
+                    val isPrem = cloudProfile.isPremium || isAdmin
+                    val existing = userDao.getUserById(signedInUid)
+                    val syncedEntity = if (existing == null) {
+                      cloudProfile.toEntity().copy(role = normalizedRole, isPremium = isPrem)
+                    } else {
+                      existing.copy(
+                        name = cloudProfile.name.ifBlank { existing.name },
+                        email = cloudProfile.email.ifBlank { existing.email },
+                        role = normalizedRole,
+                        department = cloudProfile.department.ifBlank { existing.department },
+                        studentId = cloudProfile.studentId.ifBlank { existing.studentId },
+                        isPremium = isPrem,
+                        activationCode = cloudProfile.activationCode.ifBlank { null }
+                      )
+                    }
+                    userDao.insertUser(syncedEntity)
+                    if (_currentUser.value?.id == signedInUid) {
+                      _currentUser.value = syncedEntity
+                    }
+                  }
+                }
+              }
+
+              if (isAdminSession) {
+                launch {
+                  collectWithRetry("users", { fs.observeAllUsers() }) { cloudUsers ->
+                    if (cloudUsers.isNotEmpty()) {
+                      cloudUsers.forEach { profile ->
+                        val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
+                        if (cleanId.isNotBlank()) {
+                          val existing = userDao.getUserById(cleanId)
+                          val normalizedRole = when (profile.role.trim().uppercase()) {
+                            "SUPER_ADMIN" -> "SUPER_ADMIN"
+                            "ADMIN" -> "ADMIN"
+                            else -> "STUDENT"
                           }
-                        } else {
-                          val updated = existing.copy(
-                            name = profile.name.ifBlank { existing.name },
-                            role = normalizedRole,
-                            department = profile.department.ifBlank { existing.department },
-                            studentId = profile.studentId.ifBlank { existing.studentId },
-                            isPremium = existing.isPremium || isPrem
-                          )
-                          userDao.updateUser(updated)
-                          if (currentUid == cleanId) {
-                            _currentUser.value = updated
+                          val isAdmin = isAdminRole(normalizedRole)
+                          val isPrem = profile.isPremium || isAdmin
+                          val currentUid = _currentUser.value?.id
+                          if (existing == null) {
+                            val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
+                            userDao.insertUser(entity)
+                            if (currentUid == cleanId) {
+                              _currentUser.value = entity
+                            }
+                          } else {
+                            val updated = existing.copy(
+                              name = profile.name.ifBlank { existing.name },
+                              role = normalizedRole,
+                              department = profile.department.ifBlank { existing.department },
+                              studentId = profile.studentId.ifBlank { existing.studentId },
+                              isPremium = isPrem
+                            )
+                            userDao.updateUser(updated)
+                            if (currentUid == cleanId) {
+                              _currentUser.value = updated
+                            }
                           }
                         }
                       }
                     }
                   }
                 }
-              }
-              launch {
-                collectWithRetry("access_codes", { fs.observeAccessCodes() }) { cloudCodes ->
-                  if (cloudCodes.isNotEmpty()) {
-                    val entities = cloudCodes.map { it.toEntity() }
-                    accessCodeDao.insertAccessCodes(entities)
-                    accessCodeDao.deleteAccessCodesNotIn(entities.map { it.code })
+                launch {
+                  collectWithRetry("access_codes", { fs.observeAccessCodes() }) { cloudCodes ->
+                    if (cloudCodes.isNotEmpty()) {
+                      val entities = cloudCodes.map { it.toEntity() }
+                      accessCodeDao.insertAccessCodes(entities)
+                      accessCodeDao.deleteAccessCodesNotIn(entities.map { it.code })
+                    }
                   }
                 }
               }
-            }
 
             // Announcements stream
             launch {
@@ -594,7 +608,7 @@ class TtsRepository(
       val exams = pastExamDao.getAllPastExams().ifEmpty { SeedData.getPastExams() }
       exams.forEach { fs.savePastExam(it).getOrThrow() }
 
-      val codes = accessCodeDao.getAllAccessCodes().ifEmpty { SeedData.getAccessCodes() }
+      val codes = accessCodeDao.getAllAccessCodes()
       codes.forEach { fs.saveAccessCode(it).getOrThrow() }
 
       val welcomeAnn = AnnouncementEntity(
@@ -615,91 +629,43 @@ class TtsRepository(
   // --- Auth & Users ---
   fun getAllUsersFlow(): Flow<List<UserEntity>> = userDao.getAllUsersFlow()
 
-  suspend fun login(email: String, password: String): Result<UserEntity> = withContext(Dispatchers.IO) {
-    if (!isNetworkConnected()) {
-      return@withContext Result.failure(Exception("Active internet connection required to sign in. Please connect to the internet."))
-    }
-
-    val cleanEmail = email.trim()
-    val cleanPassword = password.trim()
-    val isAdminEmail = isSystemAdminEmail(cleanEmail)
-
-    if (isAdminEmail) {
-      val isPasswordValid = cleanPassword == "Spike@6776" || cleanPassword == "Admin@123"
-      if (!isPasswordValid) {
-        val existing = userDao.getUserByEmail(cleanEmail)
-        if (existing == null || existing.password != cleanPassword) {
-          return@withContext Result.failure(Exception("Incorrect administrator password."))
-        }
-      }
-      val adminUser = UserEntity(
-        id = if (cleanEmail.startsWith("spike", ignoreCase = true)) "admin_1" else "admin_abebe",
-        name = if (cleanEmail.startsWith("spike", ignoreCase = true)) "System Administrator" else "Abebe Wotte (Admin)",
-        email = cleanEmail,
-        password = cleanPassword.ifBlank { "Spike@6776" },
-        studentId = if (cleanEmail.startsWith("spike", ignoreCase = true)) "SYS-ADMIN-01" else "SYS-ADMIN-02",
-        department = "Academic Affairs",
-        role = "ADMIN",
-        avatarUrl = "avatar_admin",
-        streakDays = 15,
-        isPremium = true
-      )
-      userDao.insertUser(adminUser)
-      _currentUser.value = adminUser
-      prefDao.setPreference(UserPreferenceEntity("active_user_id", adminUser.id))
-      try {
-        firestoreRepository?.syncUserToCloud(adminUser)
-      } catch (_: Exception) {}
-      return@withContext Result.success(adminUser)
-    }
-
-    // Require shared backend verification for all registered students
-    val fs = firestoreRepository ?: return@withContext Result.failure(Exception("Cloud service unavailable."))
-    val cloudResult = fs.getUserByEmail(cleanEmail)
-    if (cloudResult.isFailure) {
-      return@withContext Result.failure(Exception("Server verification failed. Please check your internet connection."))
-    }
-    val cloudProfile = cloudResult.getOrNull()
-      ?: return@withContext Result.failure(Exception("Account with this email not found. Please register first."))
-
-    if (cloudProfile.passwordHash.isNotBlank() && cloudProfile.passwordHash != cleanPassword) {
-      return@withContext Result.failure(Exception("Incorrect password. Please try again."))
-    }
-
-    val entity = cloudProfile.toEntity().copy(password = cleanPassword)
-    userDao.insertUser(entity)
-    _currentUser.value = entity
-    prefDao.setPreference(UserPreferenceEntity("active_user_id", entity.id))
-    Result.success(entity)
-  }
-
   suspend fun setUserRole(userId: String, newRole: String): Result<Unit> = withContext(Dispatchers.IO) {
+    val fbUser = currentFirebaseUser()
+      ?: return@withContext Result.failure(IllegalStateException("Google Admin session required to change user roles."))
+    val fs = firestoreRepository
+      ?: return@withContext Result.failure(IllegalStateException("Cloud database service unavailable."))
+
     val isAdmin = isAdminRole(newRole)
     val normalizedRole = when (newRole.trim().uppercase()) {
       "SUPER_ADMIN" -> "SUPER_ADMIN"
       "ADMIN" -> "ADMIN"
       else -> "STUDENT"
     }
-    val user = userDao.getUserById(userId)
-    val updated = if (user != null) {
-      user.copy(role = normalizedRole, isPremium = if (isAdmin) true else user.isPremium)
-    } else null
-
-    val fs = firestoreRepository
-    if (fs != null && FirebaseAuth.getInstance().currentUser != null) {
-      val cloudRes = fs.updateUserRole(userId, normalizedRole)
-      if (cloudRes.isFailure) {
-        return@withContext Result.failure(
-          cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to update user role in cloud database.")
-        )
-      }
-      if (!isAdmin && user != null && user.email.isNotBlank()) {
-        fs.deleteAdminInvite(user.email)
-      } else if (isAdmin && user != null && user.email.isNotBlank()) {
-        fs.saveAdminInvite(user.email, user.department)
-      }
+    if (userId == fbUser.uid && !isAdmin) {
+      return@withContext Result.failure(IllegalStateException("You cannot remove your own administrator access."))
     }
 
+    val user = userDao.getUserById(userId)
+    if (user != null && isSystemAdminEmail(user.email) && !isAdmin) {
+      return@withContext Result.failure(IllegalStateException("Primary system administrator accounts are protected and cannot be demoted."))
+    }
+
+    val cloudRes = fs.updateUserRole(userId, normalizedRole)
+    if (cloudRes.isFailure) {
+      return@withContext Result.failure(
+        cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to update user role in cloud database.")
+      )
+    }
+    if (!isAdmin && user != null && user.email.isNotBlank()) {
+      fs.deleteAdminInvite(user.email)
+    } else if (isAdmin && user != null && user.email.isNotBlank()) {
+      fs.saveAdminInvite(user.email, user.department)
+    }
+
+    val updated = user?.copy(
+      role = normalizedRole,
+      isPremium = isAdmin || !user.activationCode.isNullOrBlank()
+    )
     userDao.updateUserRole(userId, normalizedRole)
     if (updated != null) {
       userDao.updateUser(updated)
@@ -716,6 +682,11 @@ class TtsRepository(
     password: String,
     department: String
   ): Result<UserEntity> = withContext(Dispatchers.IO) {
+    currentFirebaseUser()
+      ?: return@withContext Result.failure(IllegalStateException("Google Admin session required to authorize administrators."))
+    val fs = firestoreRepository
+      ?: return@withContext Result.failure(IllegalStateException("Cloud database service unavailable."))
+
     val cleanEmail = email.trim().lowercase()
     if (!android.util.Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()) {
       return@withContext Result.failure(IllegalArgumentException("Please enter a valid email address."))
@@ -723,36 +694,33 @@ class TtsRepository(
     val cleanDept = department.trim().ifBlank { "Academic Directorate" }
     val cleanName = name.trim().ifBlank { cleanEmail.substringBefore("@") }
 
-    val fs = firestoreRepository
-    if (fs != null && FirebaseAuth.getInstance().currentUser != null) {
-      // Check if user already exists in Firestore by email
-      val existingCloud = fs.getUserByEmail(cleanEmail).getOrNull()
-      if (existingCloud != null) {
-        val cleanId = existingCloud.userId.ifBlank { existingCloud.id }
-        fs.updateUserRole(cleanId, "ADMIN").getOrElse {
-          return@withContext Result.failure(it)
-        }
-        val entity = existingCloud.toEntity().copy(
-          role = "ADMIN",
-          isPremium = true,
-          department = cleanDept
-        )
-        userDao.insertUser(entity)
-        if (_currentUser.value?.id == cleanId) {
-          _currentUser.value = entity
-        }
-        return@withContext Result.success(entity)
-      }
-
-      // User hasn't signed in with Google yet -> store pre-authorized Admin Invite
-      fs.saveAdminInvite(cleanEmail, cleanDept).getOrElse {
+    // Check if user already exists in Firestore by email
+    val existingCloud = fs.getUserByEmail(cleanEmail).getOrNull()
+    if (existingCloud != null) {
+      val cleanId = existingCloud.userId.ifBlank { existingCloud.id }
+      fs.updateUserRole(cleanId, "ADMIN").getOrElse {
         return@withContext Result.failure(it)
       }
+      val entity = existingCloud.toEntity().copy(
+        role = "ADMIN",
+        isPremium = true,
+        department = cleanDept
+      )
+      userDao.insertUser(entity)
+      if (_currentUser.value?.id == cleanId) {
+        _currentUser.value = entity
+      }
+      return@withContext Result.success(entity)
+    }
+
+    // User hasn't signed in with Google yet -> store pre-authorized Admin Invite
+    fs.saveAdminInvite(cleanEmail, cleanDept).getOrElse {
+      return@withContext Result.failure(it)
     }
 
     val existingLocal = userDao.getUserByEmail(cleanEmail)
     if (existingLocal != null) {
-      val updated = existingLocal.copy(role = "ADMIN", isPremium = true, department = cleanDept)
+      val updated = existingLocal.copy(role = "ADMIN", isPremium = true, department = cleanDept, password = "")
       userDao.updateUser(updated)
       return@withContext Result.success(updated)
     }
@@ -761,7 +729,7 @@ class TtsRepository(
       id = "invite_" + UUID.randomUUID().toString().replace("-", "").take(8),
       name = cleanName,
       email = cleanEmail,
-      password = password.trim(),
+      password = "",
       studentId = "ADM-INVITE",
       department = cleanDept,
       role = "ADMIN",
@@ -774,35 +742,37 @@ class TtsRepository(
   }
 
   suspend fun promoteUserByEmail(email: String): Result<UserEntity> = withContext(Dispatchers.IO) {
+    currentFirebaseUser()
+      ?: return@withContext Result.failure(IllegalStateException("Google Admin session required to promote administrators."))
+    val fs = firestoreRepository
+      ?: return@withContext Result.failure(IllegalStateException("Cloud database service unavailable."))
+
     val cleanEmail = email.trim().lowercase()
     if (!android.util.Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()) {
       return@withContext Result.failure(IllegalArgumentException("Please enter a valid email address."))
     }
 
-    val fs = firestoreRepository
-    if (fs != null && FirebaseAuth.getInstance().currentUser != null) {
-      val cloudUser = fs.getUserByEmail(cleanEmail).getOrNull()
-      if (cloudUser != null) {
-        val cleanId = cloudUser.userId.ifBlank { cloudUser.id }
-        fs.updateUserRole(cleanId, "ADMIN").getOrElse {
-          return@withContext Result.failure(it)
-        }
-        val updated = cloudUser.toEntity().copy(role = "ADMIN", isPremium = true)
-        userDao.insertUser(updated)
-        if (_currentUser.value?.id == cleanId) {
-          _currentUser.value = updated
-        }
-        return@withContext Result.success(updated)
-      } else {
-        fs.saveAdminInvite(cleanEmail, "University Administration").getOrElse {
-          return@withContext Result.failure(it)
-        }
+    val cloudUser = fs.getUserByEmail(cleanEmail).getOrNull()
+    if (cloudUser != null) {
+      val cleanId = cloudUser.userId.ifBlank { cloudUser.id }
+      fs.updateUserRole(cleanId, "ADMIN").getOrElse {
+        return@withContext Result.failure(it)
+      }
+      val updated = cloudUser.toEntity().copy(role = "ADMIN", isPremium = true)
+      userDao.insertUser(updated)
+      if (_currentUser.value?.id == cleanId) {
+        _currentUser.value = updated
+      }
+      return@withContext Result.success(updated)
+    } else {
+      fs.saveAdminInvite(cleanEmail, "University Administration").getOrElse {
+        return@withContext Result.failure(it)
       }
     }
 
     val existing = userDao.getUserByEmail(cleanEmail)
     if (existing != null) {
-      val updated = existing.copy(role = "ADMIN", isPremium = true)
+      val updated = existing.copy(role = "ADMIN", isPremium = true, password = "")
       userDao.updateUser(updated)
       if (_currentUser.value?.id == existing.id) {
         _currentUser.value = updated
@@ -818,79 +788,11 @@ class TtsRepository(
     }
   }
 
-  suspend fun register(
-    name: String,
-    email: String,
-    password: String = "student123",
-    studentId: String,
-    department: String,
-    role: String = "STUDENT"
-  ): Result<UserEntity> = withContext(Dispatchers.IO) {
-    if (!isNetworkConnected()) {
-      return@withContext Result.failure(Exception("Active internet connection required to register. Please connect to the internet."))
-    }
-    val fs = firestoreRepository ?: return@withContext Result.failure(Exception("Cloud service unavailable. Please check your connection."))
-
-    val cleanEmail = email.trim()
-    val cleanPassword = password.trim()
-    val cleanName = name.trim()
-    val cleanStudentId = studentId.trim()
-    val cleanDepartment = department.trim()
-
-    val isAdminEmail = isSystemAdminEmail(cleanEmail)
-    val assignedRole = if (isAdminEmail) "ADMIN" else role
-
-    // Prevent duplicate registrations by querying shared cloud backend
-    val existingCloud = fs.getUserByEmail(cleanEmail).getOrNull()
-    if (existingCloud != null) {
-      if (!isAdminEmail) {
-        return@withContext Result.failure(Exception("An account with this email already exists. Please sign in."))
-      }
-    }
-
-    val newUser = UserEntity(
-      id = if (isAdminEmail) (if (cleanEmail.startsWith("spike", ignoreCase = true)) "admin_1" else "admin_abebe") else "user_" + UUID.randomUUID().toString().replace("-", "").take(10),
-      name = cleanName.ifBlank { if (isAdminEmail) "System Administrator" else "TTS Student" },
-      email = cleanEmail,
-      password = cleanPassword.ifBlank { if (isAdminEmail) "Spike@6776" else "student123" },
-      studentId = cleanStudentId.ifBlank { if (isAdminEmail) "SYS-ADMIN-01" else "STU-" + UUID.randomUUID().toString().take(4).uppercase() },
-      department = cleanDepartment.ifBlank { if (isAdminEmail) "Academic Affairs" else "General Freshman Studies" },
-      role = assignedRole,
-      avatarUrl = if (assignedRole == "ADMIN") "avatar_admin" else "avatar_1",
-      streakDays = 1,
-      questionsAnsweredCount = 0,
-      correctAnswersCount = 0,
-      isPremium = (assignedRole == "ADMIN")
-    )
-
-    // Verify and save to Firestore cloud first!
-    val syncRes = fs.syncUserToCloud(newUser)
-    if (syncRes.isFailure) {
-      return@withContext Result.failure(Exception("Server registration failed. Please check your internet connection and try again."))
-    }
-
-    // Save locally only after cloud write succeeds
-    userDao.insertUser(newUser)
-    _currentUser.value = newUser
-    prefDao.setPreference(UserPreferenceEntity("active_user_id", newUser.id))
-    Result.success(newUser)
-  }
-
   suspend fun signOut() = withContext(Dispatchers.IO) {
     _currentUser.value = null
     prefDao.setPreference(UserPreferenceEntity("active_user_id", ""))
     _isDeviceUnlocked.value = false
   }
-
-  suspend fun switchUser(userId: String) = withContext(Dispatchers.IO) {
-    val user = userDao.getUserById(userId)
-    if (user != null) {
-      _currentUser.value = user
-      prefDao.setPreference(UserPreferenceEntity("active_user_id", user.id))
-    }
-  }
-
-  suspend fun switchActiveUser(userId: String) = switchUser(userId)
 
   suspend fun syncFirebaseUser(
     uid: String,
@@ -902,7 +804,9 @@ class TtsRepository(
     studentId: String = ""
   ): UserEntity = withContext(Dispatchers.IO) {
     val cleanEmail = email.trim()
-    val isAdminUser = isSystemAdminEmail(cleanEmail) || isAdminRole(role)
+    val fbUser = currentFirebaseUser()
+    val isVerifiedBootstrapped = fbUser?.isEmailVerified == true && isSystemAdminEmail(cleanEmail)
+    val isAdminUser = isVerifiedBootstrapped || isAdminRole(role)
     val effectiveRole = when {
       role.trim().equals("SUPER_ADMIN", ignoreCase = true) -> "SUPER_ADMIN"
       isAdminUser -> "ADMIN"
@@ -915,10 +819,11 @@ class TtsRepository(
       val updated = existing.copy(
         name = name.ifBlank { existing.name },
         email = cleanEmail.ifBlank { existing.email },
+        password = "",
         role = effectiveRole,
         department = department.ifBlank { existing.department },
         studentId = studentId.ifBlank { existing.studentId },
-        isPremium = effectivePremium || existing.isPremium
+        isPremium = effectivePremium
       )
       userDao.updateUser(updated)
       updated
@@ -1354,13 +1259,21 @@ class TtsRepository(
       "SPECIAL" -> "23456789ABCDEFGHJKLMNPQRSTUVWXYZ-_"
       else -> "0123456789"
     }
-    repeat(10) {
-      val generated = (1..6).map { charPool.random() }.joinToString("")
+    repeat(12) {
+      val generated = buildString(6) {
+        repeat(6) {
+          append(charPool[secureRandom.nextInt(charPool.length)])
+        }
+      }
       if (accessCodeDao.getAccessCode(generated) == null) {
         return generated
       }
     }
-    return (100000..999999).random().toString()
+    return buildString(6) {
+      repeat(6) {
+        append(charPool[secureRandom.nextInt(charPool.length)])
+      }
+    }
   }
 
   suspend fun redeemAccessCode(userId: String, userEmail: String, rawCode: String): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -1397,44 +1310,6 @@ class TtsRepository(
     // Update active user in memory - now unlocks across all devices where this account is used
     _currentUser.value = _currentUser.value?.copy(isPremium = true, activationCode = cleanCode, activatedAt = now)
     Result.success(true)
-  }
-
-  suspend fun loginWithAccessCode(rawCode: String): Result<UserEntity> = withContext(Dispatchers.IO) {
-    if (!isNetworkConnected()) {
-      return@withContext Result.failure(Exception("Active internet connection required to validate access code. Please connect to the internet."))
-    }
-    val cleanCode = rawCode.trim().uppercase()
-    if (cleanCode.length != 6) {
-      return@withContext Result.failure(Exception("Access code must be exactly 6 characters."))
-    }
-    val fs = firestoreRepository ?: return@withContext Result.failure(Exception("Backend service unavailable. Please check your connection."))
-
-    val tempUserId = "student_code_" + UUID.randomUUID().toString().replace("-", "").take(8)
-    val tempEmail = "passcode_$cleanCode@ttsacademy.edu"
-    val cloudResult = fs.redeemCloudAccessCode(cleanCode, tempUserId, tempEmail)
-    if (cloudResult.isFailure) {
-      val err = cloudResult.exceptionOrNull()
-      return@withContext Result.failure(err ?: Exception("Access code validation failed on server."))
-    }
-
-    val now = System.currentTimeMillis()
-    val student = UserEntity(
-      id = tempUserId,
-      name = "Freshman Scholar",
-      email = tempEmail,
-      studentId = "TTS-" + cleanCode,
-      department = "General Freshman Studies",
-      role = "STUDENT",
-      isPremium = true,
-      activationCode = cleanCode,
-      activatedAt = now
-    )
-    userDao.insertUser(student)
-    fs.syncUserToCloud(student)
-
-    _currentUser.value = student
-    prefDao.setPreference(UserPreferenceEntity("active_user_id", student.id))
-    Result.success(student)
   }
 
   suspend fun unlockDeviceMaterials() = withContext(Dispatchers.IO) {

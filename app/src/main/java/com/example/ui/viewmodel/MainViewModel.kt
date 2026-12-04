@@ -194,7 +194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("Cloud sync warning: ${report.errors.first()}")
           }
         }.onFailure { err ->
-          val fallbackRole = if (repository.isSystemAdminEmail(email)) "ADMIN" else "STUDENT"
+          val fallbackRole = if (firebaseUser.isEmailVerified && repository.isSystemAdminEmail(email)) "ADMIN" else "STUDENT"
           val localUser = repository.syncFirebaseUser(
             uid = uid,
             email = email,
@@ -564,55 +564,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       return true
     }
     return false
-  }
-
-  fun login(email: String, password: String, onResult: (Boolean, String) -> Unit) {
-    viewModelScope.launch {
-      val res = repository.login(email, password)
-      res.onSuccess { user ->
-        loadUserData(user.id)
-        _currentScreen.value = Screen.DASHBOARD
-        showMessage("Welcome back, ${user.name}.")
-        onResult(true, "")
-      }.onFailure { err ->
-        onResult(false, err.message ?: "Authentication failed.")
-      }
-    }
-  }
-
-  fun loginWithAccessCode(code: String, onResult: (Boolean, String) -> Unit) {
-    viewModelScope.launch {
-      val res = repository.loginWithAccessCode(code)
-      res.onSuccess { user ->
-        loadUserData(user.id)
-        _currentScreen.value = Screen.DASHBOARD
-        showMessage("Welcome, ${user.name}! Academic materials unlocked on this device.")
-        onResult(true, "Success")
-      }.onFailure { err ->
-        onResult(false, err.message ?: "Invalid or expired access code.")
-      }
-    }
-  }
-
-  fun register(
-    name: String,
-    email: String,
-    password: String,
-    studentId: String,
-    department: String,
-    onResult: (Boolean, String) -> Unit
-  ) {
-    viewModelScope.launch {
-      val res = repository.register(name, email, password, studentId, department)
-      res.onSuccess { user ->
-        loadUserData(user.id)
-        _currentScreen.value = Screen.DASHBOARD
-        showMessage("Account created! Welcome to TTS Academy, ${user.name}.")
-        onResult(true, "")
-      }.onFailure { err ->
-        onResult(false, err.message ?: "Registration failed.")
-      }
-    }
   }
 
   fun signOut() {
@@ -1067,14 +1018,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun switchUser(userId: String) {
-    viewModelScope.launch {
-      repository.switchUser(userId)
-      loadUserData()
-      showMessage("Switched account.")
-    }
-  }
-
   fun setAppTheme(theme: String) {
     viewModelScope.launch {
       repository.setAppTheme(theme)
@@ -1524,7 +1467,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     val diag = _cloudAdminDiagnostic.value
     val isAuthorizedAdmin = repository.isAdminRole(currentUser.value?.role) ||
-      repository.isSystemAdminEmail(fbUser.email ?: "") ||
+      (fbUser.isEmailVerified && repository.isSystemAdminEmail(fbUser.email ?: "")) ||
       diag?.hasAdminClaim == true ||
       diag?.hasWriteReadyAuth == true
     if (!isAuthorizedAdmin) {

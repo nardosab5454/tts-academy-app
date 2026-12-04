@@ -8,7 +8,7 @@ data class UserEntity(
   @PrimaryKey val id: String,
   val name: String,
   val email: String,
-  val password: String = "student123",
+  val password: String = "",
   val studentId: String,
   val department: String,
   val role: String, // "STUDENT" or "ADMIN"
