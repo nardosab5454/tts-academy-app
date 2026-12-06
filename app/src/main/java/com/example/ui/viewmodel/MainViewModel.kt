@@ -163,15 +163,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       _isAuthenticating.value = true
       try {
         initJob.join()
-        try {
-          firebaseUser.getIdToken(true).await()
+        val tokenClaims = try {
+          firebaseUser.getIdToken(true).await().claims
         } catch (e: CancellationException) {
           throw e
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+          emptyMap<String, Any>()
+        }
 
         val uid = firebaseUser.uid
-        val email = firebaseUser.email ?: "student@ttsacademy.edu"
+        val tokenEmail = (tokenClaims["email"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+        val email = tokenEmail ?: firebaseUser.email ?: "student@ttsacademy.edu"
         val name = firebaseUser.displayName ?: "TTS Student"
+        val tokenEmailVerified = (tokenClaims["email_verified"] as? Boolean) == true || firebaseUser.isEmailVerified
+        val roleClaim = (tokenClaims["role"] as? String)?.trim()?.lowercase()
+        val hasAdminClaim = roleClaim == "admin" || roleClaim == "super_admin" || (tokenClaims["admin"] as? Boolean) == true
+
         val profileResult = firestoreRepository.getOrCreateUserProfile(uid, email, name)
         profileResult.onSuccess { profile ->
           repository.syncFirebaseUser(
@@ -181,11 +188,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             role = profile.role,
             department = profile.department,
             isPremium = profile.isPremium,
-            studentId = profile.studentId
+            studentId = profile.studentId,
+            isEmailVerifiedOverride = tokenEmailVerified
           )
           loadUserData(uid)
           val report = repository.syncFromCloudNow()
-          if (repository.isAdminRole(profile.role)) {
+          if (repository.isAdminRole(profile.role) || hasAdminClaim) {
             _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess()
           } else {
             _cloudAdminDiagnostic.value = null
@@ -194,12 +202,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("Cloud sync warning: ${report.errors.first()}")
           }
         }.onFailure { err ->
-          val fallbackRole = if (firebaseUser.isEmailVerified && repository.isSystemAdminEmail(email)) "ADMIN" else "STUDENT"
+          val fallbackRole = if (hasAdminClaim || (tokenEmailVerified && repository.isSystemAdminEmail(email))) "ADMIN" else "STUDENT"
           val localUser = repository.syncFirebaseUser(
             uid = uid,
             email = email,
             name = name,
-            role = fallbackRole
+            role = fallbackRole,
+            isEmailVerifiedOverride = tokenEmailVerified
           )
           loadUserData(localUser.id)
           if (isOnline.value) {
@@ -233,14 +242,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           return@launch
         }
 
-        try {
-          fbUser.getIdToken(true).await()
+        val tokenClaims = try {
+          fbUser.getIdToken(true).await().claims
         } catch (e: CancellationException) {
           throw e
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+          emptyMap<String, Any>()
+        }
 
-        val email = fbUser.email ?: currentUser.value?.email ?: ""
+        val tokenEmail = (tokenClaims["email"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+        val email = tokenEmail ?: fbUser.email ?: currentUser.value?.email ?: ""
         val name = fbUser.displayName ?: currentUser.value?.name ?: "TTS Admin"
+        val tokenEmailVerified = (tokenClaims["email_verified"] as? Boolean) == true || fbUser.isEmailVerified
         val profileResult = firestoreRepository.getOrCreateUserProfile(fbUser.uid, email, name)
         profileResult.onSuccess { profile ->
           repository.syncFirebaseUser(
@@ -250,7 +263,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             role = profile.role,
             department = profile.department,
             isPremium = profile.isPremium,
-            studentId = profile.studentId
+            studentId = profile.studentId,
+            isEmailVerifiedOverride = tokenEmailVerified
           )
           loadUserData(fbUser.uid)
         }.onFailure { err ->
@@ -615,9 +629,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun createAdmin(name: String, email: String, password: String, department: String) {
+  fun createAdmin(
+    name: String,
+    email: String,
+    password: String,
+    department: String,
+    onResult: (Boolean, String?) -> Unit = { _, _ -> }
+  ) {
     validateAdminCloudSession()?.let { err ->
       _lastAdminError.value = err
+      onResult(false, err)
       return
     }
     viewModelScope.launch {
@@ -625,18 +646,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       res.onSuccess { admin ->
         _lastAdminError.value = null
         showMessage("Admin privileges granted for ${admin.email}.")
+        onResult(true, null)
       }.onFailure { err ->
         val msg = err.message ?: "Failed to add administrator."
         _lastAdminError.value = msg
         showMessage("Failed to add administrator: $msg")
+        onResult(false, msg)
         launch { refreshDiagnosticOnAdminError() }
       }
     }
   }
 
-  fun promoteUserByEmail(email: String) {
+  fun promoteUserByEmail(email: String, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
     validateAdminCloudSession()?.let { err ->
       _lastAdminError.value = err
+      onResult(false, err)
       return
     }
     viewModelScope.launch {
@@ -644,10 +668,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       res.onSuccess { user ->
         _lastAdminError.value = null
         showMessage("Granted full administrator privileges to ${user.name} (${user.email}).")
+        onResult(true, null)
       }.onFailure { err ->
         val msg = err.message ?: "Could not promote user."
         _lastAdminError.value = msg
         showMessage("Could not promote user: $msg")
+        onResult(false, msg)
         launch { refreshDiagnosticOnAdminError() }
       }
     }
@@ -932,20 +958,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     customCode: String? = null,
     onResult: (String) -> Unit
   ) {
+    generateAccessCodeWithStatus(note, format, customCode) { code, _ ->
+      onResult(code)
+    }
+  }
+
+  fun generateAccessCodeWithStatus(
+    note: String,
+    format: String = "NUMERIC",
+    customCode: String? = null,
+    onResult: (String, String?) -> Unit
+  ) {
+    validateAdminCloudSession()?.let { err ->
+      _lastAdminError.value = err
+      onResult("", err)
+      return
+    }
     val admin = currentUser.value
-    val adminId = admin?.id ?: "admin_1"
+    val adminId = admin?.id ?: FirebaseAuth.getInstance().currentUser?.uid ?: "admin_1"
     viewModelScope.launch {
       try {
         val newCode = repository.generateAccessCode(adminId, note, format, customCode)
         _lastAdminError.value = null
         showMessage("Generated Access Code: ${newCode.code}")
-        onResult(newCode.code)
+        onResult(newCode.code, null)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
         val msg = e.localizedMessage ?: e.message ?: "Failed to generate access code."
         _lastAdminError.value = msg
         showMessage("Failed to generate access code: $msg")
-        onResult("")
+        onResult("", msg)
         launch { refreshDiagnosticOnAdminError() }
       }
     }
@@ -1466,10 +1508,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       return msg
     }
     val diag = _cloudAdminDiagnostic.value
+    val resolvedEmail = fbUser.email?.trim().orEmpty().ifBlank { currentUser.value?.email.orEmpty() }
     val isAuthorizedAdmin = repository.isAdminRole(currentUser.value?.role) ||
-      (fbUser.isEmailVerified && repository.isSystemAdminEmail(fbUser.email ?: "")) ||
+      repository.isSystemAdminEmail(resolvedEmail) ||
       diag?.hasAdminClaim == true ||
-      diag?.hasWriteReadyAuth == true
+      diag?.hasWriteReadyAuth == true ||
+      diag?.isInvitedEmail == true
     if (!isAuthorizedAdmin) {
       val msg = "Unauthorized: Administrator permissions required."
       showMessage(msg)
@@ -1489,7 +1533,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   // --- Admin operations ---
-  fun adminSaveCourse(course: CourseEntity, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
+  fun adminSaveCourse(
+    course: CourseEntity,
+    isNewDocument: Boolean = false,
+    onResult: (Boolean, String?) -> Unit = { _, _ -> }
+  ) {
     validateAdminCloudSession()?.let { err ->
       _lastAdminError.value = err
       onResult(false, err)
@@ -1497,7 +1545,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     viewModelScope.launch {
       try {
-        repository.saveCourse(course)
+        repository.saveCourse(course, isNewDocument = isNewDocument)
         _lastAdminError.value = null
         showMessage("Course '${course.title}' published to central cloud database.")
         onResult(true, null)
@@ -1529,7 +1577,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun adminSaveTopic(topic: TopicEntity, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
+  fun adminSaveTopic(
+    topic: TopicEntity,
+    isNewDocument: Boolean = false,
+    onResult: (Boolean, String?) -> Unit = { _, _ -> }
+  ) {
     validateAdminCloudSession()?.let { err ->
       _lastAdminError.value = err
       onResult(false, err)
@@ -1537,7 +1589,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     viewModelScope.launch {
       try {
-        repository.saveTopic(topic)
+        repository.saveTopic(topic, isNewDocument = isNewDocument)
         _lastAdminError.value = null
         showMessage("Section '${topic.title}' published to central cloud database.")
         onResult(true, null)
@@ -1569,7 +1621,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun adminSaveQuestion(question: QuestionEntity, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
+  fun adminSaveQuestion(
+    question: QuestionEntity,
+    isNewDocument: Boolean = false,
+    onResult: (Boolean, String?) -> Unit = { _, _ -> }
+  ) {
     validateAdminCloudSession()?.let { err ->
       _lastAdminError.value = err
       onResult(false, err)
@@ -1577,7 +1633,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     viewModelScope.launch {
       try {
-        repository.saveQuestion(question)
+        repository.saveQuestion(question, isNewDocument = isNewDocument)
         _lastAdminError.value = null
         showMessage("Question published to central cloud database & synced.")
         onResult(true, null)
@@ -1609,7 +1665,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun adminSaveNote(note: NoteEntity, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
+  fun adminSaveNote(
+    note: NoteEntity,
+    isNewDocument: Boolean = false,
+    onResult: (Boolean, String?) -> Unit = { _, _ -> }
+  ) {
     validateAdminCloudSession()?.let { err ->
       _lastAdminError.value = err
       onResult(false, err)
@@ -1617,7 +1677,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     viewModelScope.launch {
       try {
-        repository.saveNote(note)
+        repository.saveNote(note, isNewDocument = isNewDocument)
         _lastAdminError.value = null
         showMessage("Revision note '${note.title}' published to central cloud database.")
         onResult(true, null)
@@ -1649,7 +1709,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun adminSavePastExam(exam: PastExamEntity, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
+  fun adminSavePastExam(
+    exam: PastExamEntity,
+    isNewDocument: Boolean = false,
+    onResult: (Boolean, String?) -> Unit = { _, _ -> }
+  ) {
     validateAdminCloudSession()?.let { err ->
       _lastAdminError.value = err
       onResult(false, err)
@@ -1657,7 +1721,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     viewModelScope.launch {
       try {
-        repository.savePastExam(exam)
+        repository.savePastExam(exam, isNewDocument = isNewDocument)
         _lastAdminError.value = null
         showMessage("Past exam '${exam.title}' published to central cloud database.")
         onResult(true, null)

@@ -327,6 +327,8 @@ class TtsRepository(
                       val entities = cloudCodes.map { it.toEntity() }
                       accessCodeDao.insertAccessCodes(entities)
                       accessCodeDao.deleteAccessCodesNotIn(entities.map { it.code })
+                    } else {
+                      accessCodeDao.deleteAllAccessCodes()
                     }
                   }
                 }
@@ -339,6 +341,8 @@ class TtsRepository(
                   val entities = cloudAnnouncements.map { it.toEntity() }
                   announcementDao.insertAnnouncements(entities)
                   announcementDao.deleteAnnouncementsNotIn(entities.map { it.id })
+                } else {
+                  announcementDao.deleteAllAnnouncements()
                 }
               }
             }
@@ -459,6 +463,8 @@ class TtsRepository(
         val entities = announcements.map { it.toEntity() }
         announcementDao.insertAnnouncements(entities)
         announcementDao.deleteAnnouncementsNotIn(entities.map { it.id })
+      } else {
+        announcementDao.deleteAllAnnouncements()
       }
     }.onFailure { e ->
       Log.e("TtsRepository", "Announcements sync error", e)
@@ -801,11 +807,13 @@ class TtsRepository(
     role: String = "STUDENT",
     department: String = "Computer Science",
     isPremium: Boolean = false,
-    studentId: String = ""
+    studentId: String = "",
+    isEmailVerifiedOverride: Boolean? = null
   ): UserEntity = withContext(Dispatchers.IO) {
     val cleanEmail = email.trim()
     val fbUser = currentFirebaseUser()
-    val isVerifiedBootstrapped = fbUser?.isEmailVerified == true && isSystemAdminEmail(cleanEmail)
+    val emailVerified = isEmailVerifiedOverride ?: (fbUser?.isEmailVerified == true)
+    val isVerifiedBootstrapped = emailVerified && isSystemAdminEmail(cleanEmail)
     val isAdminUser = isVerifiedBootstrapped || isAdminRole(role)
     val effectiveRole = when {
       role.trim().equals("SUPER_ADMIN", ignoreCase = true) -> "SUPER_ADMIN"
@@ -883,28 +891,28 @@ class TtsRepository(
     topicDao.getTopicsForCourse(courseId)
   }
 
-  suspend fun saveCourse(course: CourseEntity) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to save courses to cloud.")
-    }
+  suspend fun saveCourse(course: CourseEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
     val cleanCourse = course.copy(id = course.id.trim())
-    fs.saveCourse(cleanCourse).getOrElse { throw it }
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to save courses to cloud.")
+      }
+      fs.saveCourse(cleanCourse, isNewDocument = isNewDocument).getOrElse { throw it }
+    }
     courseDao.insertCourse(cleanCourse)
     courseDao.recalculateCounts(cleanCourse.id)
   }
 
   suspend fun deleteCourse(courseId: String) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to delete courses from cloud.")
-    }
     val courseTopics = topicDao.getTopicsForCourse(courseId)
-    fs.deleteCourse(courseId).getOrElse { throw it }
-    courseTopics.forEach { topic ->
-      try { fs.deleteTopic(topic.id) } catch (_: Exception) {}
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to delete courses from cloud.")
+      }
+      fs.deleteCourse(courseId).getOrElse { throw it }
+      courseTopics.forEach { topic ->
+        try { fs.deleteTopic(topic.id) } catch (_: Exception) {}
+      }
     }
     courseDao.deleteCourse(courseId)
     questionDao.deleteQuestionsForCourse(courseId)
@@ -915,23 +923,23 @@ class TtsRepository(
 
   fun getAllTopicsFlow(): Flow<List<TopicEntity>> = topicDao.getAllTopicsFlow()
 
-  suspend fun saveTopic(topic: TopicEntity) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to save sections to cloud.")
+  suspend fun saveTopic(topic: TopicEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to save sections to cloud.")
+      }
+      fs.saveTopic(topic, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    fs.saveTopic(topic).getOrElse { throw it }
     topicDao.insertTopic(topic)
   }
 
   suspend fun deleteTopic(topicId: String) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to delete sections from cloud.")
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to delete sections from cloud.")
+      }
+      fs.deleteTopic(topicId).getOrElse { throw it }
     }
-    fs.deleteTopic(topicId).getOrElse { throw it }
     topicDao.deleteTopic(topicId)
   }
 
@@ -958,43 +966,47 @@ class TtsRepository(
     questionDao.searchQuestions(query)
   }
 
-  suspend fun saveQuestion(question: QuestionEntity) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to save questions to cloud.")
-    }
+  suspend fun saveQuestion(question: QuestionEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
     val cleanQuestion = question.copy(
       id = question.id.trim(),
       courseId = question.courseId.trim(),
       topicId = question.topicId.trim().ifBlank { "T_GEN" }
     )
-    fs.saveQuestion(cleanQuestion).getOrElse { throw it }
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to save questions to cloud.")
+      }
+      fs.saveQuestion(cleanQuestion, isNewDocument = isNewDocument).getOrElse { throw it }
+    }
     questionDao.insertQuestion(cleanQuestion)
     courseDao.recalculateCounts(cleanQuestion.courseId)
-    courseDao.getCourseById(cleanQuestion.courseId)?.let { updatedCourse ->
-      try {
-        fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-      } catch (_: Exception) {}
+    firestoreRepository?.let { fs ->
+      courseDao.getCourseById(cleanQuestion.courseId)?.let { updatedCourse ->
+        try {
+          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+        } catch (_: Exception) {}
+      }
     }
   }
 
   suspend fun deleteQuestion(questionId: String, courseId: String? = null) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to delete questions from cloud.")
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to delete questions from cloud.")
+      }
+      fs.deleteQuestion(questionId).getOrElse { throw it }
     }
-    fs.deleteQuestion(questionId).getOrElse { throw it }
     val q = if (courseId == null) questionDao.getQuestionById(questionId) else null
     val targetCourseId = courseId ?: q?.courseId
     questionDao.deleteQuestion(questionId)
     if (targetCourseId != null) {
       courseDao.recalculateCounts(targetCourseId)
-      courseDao.getCourseById(targetCourseId)?.let { updatedCourse ->
-        try {
-          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-        } catch (_: Exception) {}
+      firestoreRepository?.let { fs ->
+        courseDao.getCourseById(targetCourseId)?.let { updatedCourse ->
+          try {
+            fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+          } catch (_: Exception) {}
+        }
       }
     }
   }
@@ -1016,43 +1028,47 @@ class TtsRepository(
     noteDao.searchNotes(query)
   }
 
-  suspend fun saveNote(note: NoteEntity) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to save notes to cloud.")
-    }
+  suspend fun saveNote(note: NoteEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
     val cleanNote = note.copy(
       id = note.id.trim(),
       courseId = note.courseId.trim(),
       topicId = note.topicId.trim().ifBlank { "T_GEN" }
     )
-    fs.saveNote(cleanNote).getOrElse { throw it }
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to save notes to cloud.")
+      }
+      fs.saveNote(cleanNote, isNewDocument = isNewDocument).getOrElse { throw it }
+    }
     noteDao.insertNote(cleanNote)
     courseDao.recalculateCounts(cleanNote.courseId)
-    courseDao.getCourseById(cleanNote.courseId)?.let { updatedCourse ->
-      try {
-        fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-      } catch (_: Exception) {}
+    firestoreRepository?.let { fs ->
+      courseDao.getCourseById(cleanNote.courseId)?.let { updatedCourse ->
+        try {
+          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+        } catch (_: Exception) {}
+      }
     }
   }
 
   suspend fun deleteNote(noteId: String, courseId: String? = null) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to delete notes from cloud.")
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to delete notes from cloud.")
+      }
+      fs.deleteNote(noteId).getOrElse { throw it }
     }
-    fs.deleteNote(noteId).getOrElse { throw it }
     val n = if (courseId == null) noteDao.getNoteById(noteId) else null
     val targetCourseId = courseId ?: n?.courseId
     noteDao.deleteNote(noteId)
     if (targetCourseId != null) {
       courseDao.recalculateCounts(targetCourseId)
-      courseDao.getCourseById(targetCourseId)?.let { updatedCourse ->
-        try {
-          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-        } catch (_: Exception) {}
+      firestoreRepository?.let { fs ->
+        courseDao.getCourseById(targetCourseId)?.let { updatedCourse ->
+          try {
+            fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+          } catch (_: Exception) {}
+        }
       }
     }
   }
@@ -1066,23 +1082,23 @@ class TtsRepository(
     pastExamDao.getPastExamById(id)
   }
 
-  suspend fun savePastExam(exam: PastExamEntity) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to save past exams to cloud.")
+  suspend fun savePastExam(exam: PastExamEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to save past exams to cloud.")
+      }
+      fs.savePastExam(exam, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    fs.savePastExam(exam).getOrElse { throw it }
     pastExamDao.insertPastExam(exam)
   }
 
   suspend fun deletePastExam(examId: String) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to delete past exams from cloud.")
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to delete past exams from cloud.")
+      }
+      fs.deletePastExam(examId).getOrElse { throw it }
     }
-    fs.deletePastExam(examId).getOrElse { throw it }
     pastExamDao.deletePastExam(examId)
   }
 
@@ -1179,22 +1195,22 @@ class TtsRepository(
   fun getAllAnnouncementsFlow(): Flow<List<AnnouncementEntity>> = announcementDao.getAllAnnouncementsFlow()
 
   suspend fun saveAnnouncement(announcement: AnnouncementEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to broadcast announcements to cloud.")
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to broadcast announcements to cloud.")
+      }
+      fs.saveAnnouncement(announcement, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    fs.saveAnnouncement(announcement, isNewDocument = isNewDocument).getOrElse { throw it }
     announcementDao.insertAnnouncement(announcement)
   }
 
   suspend fun deleteAnnouncement(id: String) = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository
-      ?: throw IllegalStateException("Cloud database repository unavailable.")
-    if (FirebaseAuth.getInstance().currentUser == null) {
-      throw IllegalStateException("Google Administrator sign-in required to delete announcements from cloud.")
+    firestoreRepository?.let { fs ->
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to delete announcements from cloud.")
+      }
+      fs.deleteAnnouncement(id).getOrElse { throw it }
     }
-    fs.deleteAnnouncement(id).getOrElse { throw it }
     announcementDao.deleteAnnouncement(id)
   }
 
@@ -1244,7 +1260,7 @@ class TtsRepository(
     )
 
     val fs = firestoreRepository ?: throw IllegalStateException("Cloud repository unavailable.")
-    val saveRes = fs.saveAccessCode(entity)
+    val saveRes = fs.saveAccessCode(entity, isNewDocument = customCode.isNullOrBlank())
     if (saveRes.isFailure) {
       throw saveRes.exceptionOrNull() ?: Exception("Failed to publish access code to cloud database.")
     }

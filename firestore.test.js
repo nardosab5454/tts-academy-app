@@ -1353,6 +1353,81 @@ test("Hardened boundaries: blocks email spoofing on user create, protects primar
   );
 });
 
+test("Mixed-case email owner update and full abebewottee admin lifecycle pass cleanly within expression limits", async () => {
+  const createdAt = new Date(Date.now() - 10000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const rawDb = ctx.firestore();
+    await rawDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "alice@ttsacademy.edu",
+      name: "Alice Student",
+      role: "STUDENT",
+      isPremium: false,
+      activationCode: "",
+      createdAt,
+    });
+    await rawDb.collection("users").doc("abebe_legacy_uid").set({
+      userId: "abebe_legacy_uid",
+      email: "AbebeWottee@gmail.com",
+      name: "Abebe Admin",
+      role: "STUDENT",
+      isPremium: false,
+      activationCode: "",
+      createdAt,
+    });
+  });
 
+  // Owner updating own profile with mixed-case email succeeds (case-insensitive match)
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "Alice@TTSAcademy.edu",
+    email_verified: true,
+  }).firestore();
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "Alice@TTSAcademy.edu",
+      name: "Alice Freshman",
+      role: "STUDENT",
+      department: "Engineering",
+      isPremium: false,
+      activationCode: "",
+      questionsAnsweredCount: 10,
+      correctAnswersCount: 9,
+      enrolledCourses: ["MATH_101"],
+      createdAt,
+      updatedAt: new Date(),
+    })
+  );
 
+  // Bootstrapped admin abebewottee@gmail.com repairs own role from STUDENT -> ADMIN and performs full CRUD
+  const abebeDb = verifiedAdminContext("abebe_legacy_uid", "abebewottee@gmail.com").firestore();
+  await assertSucceeds(
+    abebeDb.collection("users").doc("abebe_legacy_uid").set({
+      userId: "abebe_legacy_uid",
+      email: "abebewottee@gmail.com",
+      name: "Abebe Admin",
+      role: "ADMIN",
+      department: "Academic Affairs",
+      isPremium: true,
+      activationCode: "",
+      createdAt,
+      updatedAt: new Date(),
+    })
+  );
 
+  const now = new Date();
+  await assertSucceeds(
+    abebeDb.collection("announcements").doc("ann_full_1").set({
+      id: "ann_full_1",
+      title: "Welcome Back",
+      content: "Semester 2 classes start Monday.",
+      message: "Semester 2 classes start Monday.",
+      category: "GENERAL",
+      isUrgent: false,
+      isPublished: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(abebeDb.collection("announcements").doc("ann_full_1").delete());
+});

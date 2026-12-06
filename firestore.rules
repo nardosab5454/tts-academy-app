@@ -15,30 +15,39 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function tokenHasVerifiedEmail(tok) {
+      return 'email_verified' in tok &&
+        tok.email_verified == true &&
+        'email' in tok &&
+        tok.email is string &&
+        tok.email.size() > 3 &&
+        tok.email.size() <= 150;
+    }
+
     function hasVerifiedEmail() {
-      return isSignedIn() &&
-        'email_verified' in request.auth.token &&
-        request.auth.token.email_verified == true &&
-        'email' in request.auth.token &&
-        request.auth.token.email is string &&
-        request.auth.token.email.size() > 3 &&
-        request.auth.token.email.size() <= 150;
+      return isSignedIn() && tokenHasVerifiedEmail(request.auth.token);
     }
 
     // Verifies server-signed Firebase Auth custom claims for an 'admin' role
+    function tokenHasAdminClaim(tok) {
+      return ('role' in tok &&
+              tok.role is string &&
+              tok.role.trim().lower() in ['admin', 'super_admin']) ||
+             ('admin' in tok && tok.admin == true);
+    }
+
     function hasAdminRoleClaim() {
-      return isSignedIn() && (
-        ('role' in request.auth.token &&
-         request.auth.token.role is string &&
-         request.auth.token.role.trim().lower() in ['admin', 'super_admin']) ||
-        ('admin' in request.auth.token &&
-         request.auth.token.admin == true)
-      );
+      return isSignedIn() && tokenHasAdminClaim(request.auth.token);
     }
 
     function isBootstrappedAdmin() {
-      return hasVerifiedEmail() &&
+      return isSignedIn() &&
+        tokenHasVerifiedEmail(request.auth.token) &&
         request.auth.token.email.trim().lower() in ['spikenarrd@gmail.com', 'abebewottee@gmail.com'];
+    }
+
+    function isPrimaryAdmin() {
+      return hasAdminRoleClaim() || isBootstrappedAdmin();
     }
 
     function isProtectedBootstrappedUserDoc(docData) {
@@ -46,29 +55,6 @@ service cloud.firestore {
         'email' in docData &&
         docData.email is string &&
         docData.email.trim().lower() in ['spikenarrd@gmail.com', 'abebewottee@gmail.com'];
-    }
-
-    function isInvitedAdmin() {
-      return hasVerifiedEmail() &&
-        isValidEmailDocId(request.auth.token.email.trim().lower()) &&
-        exists(/databases/$(database)/documents/admin_invites/$(request.auth.token.email.trim().lower()));
-    }
-
-    function hasAdminRole(userDoc) {
-      return userDoc != null &&
-        userDoc.data != null &&
-        'role' in userDoc.data &&
-        userDoc.data.role is string &&
-        userDoc.data.role.trim().upper() in ['ADMIN', 'SUPER_ADMIN'];
-    }
-
-    function isAdmin() {
-      return hasAdminRoleClaim() ||
-        isBootstrappedAdmin() ||
-        (isSignedIn() &&
-         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         hasAdminRole(get(/databases/$(database)/documents/users/$(request.auth.uid)))) ||
-        isInvitedAdmin();
     }
 
     function isValidId(id) {
@@ -86,240 +72,355 @@ service cloud.firestore {
         id.matches('^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$');
     }
 
-    function incoming() {
-      return request.resource.data;
+    function hasInvitedEmailDoc(cleanEmail) {
+      return isValidEmailDocId(cleanEmail) &&
+        exists(/databases/$(database)/documents/admin_invites/$(cleanEmail));
     }
 
-    function existing() {
-      return resource.data;
+    function isInvitedAdmin() {
+      return isSignedIn() &&
+        tokenHasVerifiedEmail(request.auth.token) &&
+        hasInvitedEmailDoc(request.auth.token.email.trim().lower());
+    }
+
+    function hasAdminRole(userDoc) {
+      return userDoc != null &&
+        userDoc.data != null &&
+        'role' in userDoc.data &&
+        userDoc.data.role is string &&
+        userDoc.data.role.trim().upper() in ['ADMIN', 'SUPER_ADMIN'];
+    }
+
+    function hasAdminUserDoc() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath) && hasAdminRole(get(userPath));
+    }
+
+    function isAdmin() {
+      return isPrimaryAdmin() ||
+        (isSignedIn() && hasAdminUserDoc()) ||
+        isInvitedAdmin();
     }
 
     function isValidCreateTimestamp(ts) {
       return ts is timestamp && ts <= request.time;
     }
 
-    function isValidUpdateCreatedAt(data) {
-      return data.createdAt is timestamp && (
-        ('createdAt' in existing() && existing().createdAt is timestamp)
-          ? data.createdAt == existing().createdAt
-          : data.createdAt <= request.time
+    function isValidUpdateCreatedAt(d, e) {
+      return d.createdAt is timestamp && (
+        ('createdAt' in e && e.createdAt is timestamp)
+          ? d.createdAt == e.createdAt
+          : d.createdAt <= request.time
       );
     }
 
-    function isValidUserProfile(data, docId) {
-      return data.keys().hasAll(['userId', 'email', 'name', 'role', 'isPremium', 'createdAt']) &&
-        data.keys().hasOnly([
+    function tokenEmailMatches(email) {
+      let tok = request.auth.token;
+      return !('email' in tok) ||
+        !(tok.email is string) ||
+        tok.email.size() <= 3 ||
+        email.trim().lower() == tok.email.trim().lower();
+    }
+
+    function isValidUserProfile(d, docId) {
+      return d.keys().hasAll(['userId', 'email', 'name', 'role', 'isPremium', 'createdAt']) &&
+        d.keys().hasOnly([
           'userId', 'email', 'name', 'role', 'department', 'studentId',
           'isPremium', 'activationCode', 'questionsAnsweredCount',
           'correctAnswersCount', 'enrolledCourses', 'createdAt', 'updatedAt'
         ]) &&
-        data.userId == docId &&
-        data.userId is string && isValidId(data.userId) &&
-        data.email is string && data.email.size() > 3 && data.email.size() <= 150 &&
-        data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
-        data.role is string && data.role in ['STUDENT', 'ADMIN', 'SUPER_ADMIN'] &&
-        data.isPremium is bool &&
-        (!('department' in data) || data.department == null || (data.department is string && data.department.size() <= 150)) &&
-        (!('studentId' in data) || data.studentId == null || (data.studentId is string && data.studentId.size() <= 50)) &&
-        (!('activationCode' in data) || data.activationCode == null || (data.activationCode is string && data.activationCode.size() <= 20)) &&
-        (!('questionsAnsweredCount' in data) || data.questionsAnsweredCount == null || (data.questionsAnsweredCount is int && data.questionsAnsweredCount >= 0 && data.questionsAnsweredCount <= 1000000)) &&
-        (!('correctAnswersCount' in data) || data.correctAnswersCount == null || (data.correctAnswersCount is int && data.correctAnswersCount >= 0 && data.correctAnswersCount <= 1000000)) &&
-        (!('enrolledCourses' in data) || data.enrolledCourses == null || (data.enrolledCourses is list && data.enrolledCourses.size() <= 100)) &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+        d.userId == docId &&
+        d.email is string && d.email.size() > 3 && d.email.size() <= 150 &&
+        d.name is string && d.name.size() > 0 && d.name.size() <= 100 &&
+        d.role is string && d.role in ['STUDENT', 'ADMIN', 'SUPER_ADMIN'] &&
+        d.isPremium is bool &&
+        (!('department' in d) || d.department == null || (d.department is string && d.department.size() <= 150)) &&
+        (!('studentId' in d) || d.studentId == null || (d.studentId is string && d.studentId.size() <= 50)) &&
+        (!('activationCode' in d) || d.activationCode == null || (d.activationCode is string && d.activationCode.size() <= 20)) &&
+        (!('questionsAnsweredCount' in d) || d.questionsAnsweredCount == null || (d.questionsAnsweredCount is int && d.questionsAnsweredCount >= 0 && d.questionsAnsweredCount <= 1000000)) &&
+        (!('correctAnswersCount' in d) || d.correctAnswersCount == null || (d.correctAnswersCount is int && d.correctAnswersCount >= 0 && d.correctAnswersCount <= 1000000)) &&
+        (!('enrolledCourses' in d) || d.enrolledCourses == null || (d.enrolledCourses is list && d.enrolledCourses.size() <= 100)) &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
     }
 
-    function isValidAdminInvite(data, inviteEmail) {
-      return data.keys().hasAll(['email', 'department', 'invitedBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['email', 'department', 'invitedBy', 'createdAt', 'updatedAt']) &&
-        data.email is string && data.email.trim().lower() == inviteEmail.trim().lower() &&
-        data.department is string && data.department.size() > 0 && data.department.size() <= 150 &&
-        data.invitedBy is string && data.invitedBy.size() > 0 && data.invitedBy.size() <= 128 &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    function verifyCodeRedemption(code) {
+      let codePath = /databases/$(database)/documents/access_codes/$(code);
+      let beforeCode = get(codePath).data;
+      let afterCode = getAfter(codePath).data;
+      return beforeCode.isRedeemed == false &&
+        beforeCode.expiresAt > request.time &&
+        afterCode.isRedeemed == true &&
+        afterCode.redeemedByUserId == request.auth.uid;
     }
 
-    function isValidQuizAttempt(data, attemptId, userId) {
-      return data.keys().hasAll(['id', 'userId', 'courseId', 'score', 'totalQuestions', 'percentage', 'completedAt']) &&
-        data.keys().hasOnly(['id', 'userId', 'courseId', 'topicId', 'score', 'totalQuestions', 'percentage', 'completedAt']) &&
-        data.id == attemptId && isValidId(data.id) &&
-        data.userId == userId &&
-        data.courseId is string && isValidId(data.courseId) &&
-        (!('topicId' in data) || data.topicId == null || (data.topicId is string && data.topicId.size() <= 128)) &&
-        data.score is int && data.score >= 0 &&
-        data.totalQuestions is int && data.totalQuestions > 0 && data.totalQuestions <= 500 &&
-        data.score <= data.totalQuestions &&
-        data.percentage is int && data.percentage >= 0 && data.percentage <= 100 &&
-        data.completedAt is timestamp;
+    function canOwnerRedeemCode(d) {
+      return d.isPremium == true &&
+        'activationCode' in d &&
+        d.activationCode is string &&
+        isValidId(d.activationCode) &&
+        exists(/databases/$(database)/documents/access_codes/$(d.activationCode)) &&
+        verifyCodeRedemption(d.activationCode);
     }
 
-    function isValidBookmark(data, bookmarkId, userId) {
-      return data.keys().hasAll(['id', 'userId', 'questionId', 'courseId', 'savedAt']) &&
-        data.keys().hasOnly(['id', 'userId', 'questionId', 'courseId', 'topicId', 'savedAt']) &&
-        data.id == bookmarkId && isValidId(data.id) &&
-        data.userId == userId &&
-        data.questionId is string && isValidId(data.questionId) &&
-        data.courseId is string && isValidId(data.courseId) &&
-        (!('topicId' in data) || data.topicId == null || (data.topicId is string && data.topicId.size() <= 128)) &&
-        data.savedAt is timestamp;
+    function canOwnerCreateUser(userId, d) {
+      return request.auth.uid == userId &&
+        d.role == 'STUDENT' &&
+        d.isPremium == false &&
+        (!('activationCode' in d) || d.activationCode == null || d.activationCode == '') &&
+        tokenEmailMatches(d.email);
     }
 
-    function isValidUserStudyNote(data, noteId, userId) {
-      return data.keys().hasAll(['id', 'userId', 'courseId', 'title', 'content', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'userId', 'courseId', 'title', 'content', 'tags', 'createdAt']) &&
-        data.id == noteId && isValidId(data.id) &&
-        data.userId == userId &&
-        data.courseId is string && isValidId(data.courseId) &&
-        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
-        data.content is string && data.content.size() > 0 && data.content.size() <= 20000 &&
-        (!('tags' in data) || data.tags == null || (data.tags is list && data.tags.size() <= 20)) &&
-        data.createdAt is timestamp;
+    function canOwnerUpdateUser(userId, d, e) {
+      let sameEmail = !('email' in e) || !(e.email is string) || e.email == '' ||
+        d.email.trim().lower() == e.email.trim().lower();
+      let sameRole = ('role' in e && e.role in ['STUDENT', 'ADMIN', 'SUPER_ADMIN'])
+        ? d.role == e.role
+        : d.role == 'STUDENT';
+      let samePremium = ('isPremium' in e && e.isPremium is bool)
+        ? d.isPremium == e.isPremium
+        : d.isPremium == false;
+      let sameCode = ((!('activationCode' in e) || e.activationCode == null) &&
+          (!('activationCode' in d) || d.activationCode == null || d.activationCode == '')) ||
+        ('activationCode' in e && e.activationCode is string &&
+          'activationCode' in d && d.activationCode == e.activationCode);
+      return request.auth.uid == userId &&
+        (!('userId' in e) || e.userId == null || d.userId == e.userId) &&
+        sameEmail &&
+        sameRole && (
+          (samePremium && sameCode) ||
+          canOwnerRedeemCode(d)
+        );
     }
 
-    function isValidAnnouncement(data, docId) {
-      return data.keys().hasAll(['id', 'title', 'content', 'isUrgent', 'isPublished', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'title', 'content', 'message', 'category', 'author', 'isUrgent', 'isPublished', 'createdAt', 'updatedAt']) &&
-        data.id == docId && isValidId(data.id) &&
-        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
-        data.content is string && data.content.size() > 0 && data.content.size() <= 5000 &&
-        (!('message' in data) || data.message == null || (data.message is string && data.message.size() <= 5000)) &&
-        (!('category' in data) || data.category == null || (data.category is string && data.category.size() <= 50)) &&
-        (!('author' in data) || data.author == null || (data.author is string && data.author.size() <= 100)) &&
-        data.isUrgent is bool &&
-        data.isPublished is bool &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    function canAdminUpdateUser(d, e) {
+      return isPrimaryAdmin() || (
+        isAdmin() && (
+          !isProtectedBootstrappedUserDoc(e) ||
+          (d.role in ['ADMIN', 'SUPER_ADMIN'] &&
+           d.email.trim().lower() == e.email.trim().lower())
+        )
+      );
     }
 
-    function isValidCourse(data, docId) {
-      return data.keys().hasAll(['id', 'code', 'title', 'category', 'isPublished', 'createdAt']) &&
-        data.keys().hasOnly([
+    function verifyUserActivatedWithCode(code) {
+      let userAfter = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return userAfter.activationCode == code && userAfter.isPremium == true;
+    }
+
+    function canStudentRedeemAccessCode(code, d, e) {
+      return e.isRedeemed == false &&
+        e.expiresAt > request.time &&
+        d.isRedeemed == true &&
+        d.redeemedByUserId == request.auth.uid &&
+        (!('email' in request.auth.token) ||
+         !(request.auth.token.email is string) ||
+         request.auth.token.email.size() <= 3 ||
+         (d.redeemedByEmail is string &&
+          d.redeemedByEmail.trim().lower() == request.auth.token.email.trim().lower())) &&
+        existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        verifyUserActivatedWithCode(code) &&
+        d.expiresAt == e.expiresAt &&
+        d.createdByAdminId == e.createdByAdminId &&
+        d.note == e.note &&
+        d.diff(e).affectedKeys().hasOnly([
+          'isRedeemed', 'redeemedByUserId', 'redeemedByEmail', 'redeemedAt'
+        ]) &&
+        d.redeemedAt is timestamp &&
+        d.redeemedAt <= request.time;
+    }
+
+    function isValidAdminInvite(d, inviteEmail) {
+      return d.keys().hasAll(['email', 'department', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['email', 'department', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        d.email is string && d.email.trim().lower() == inviteEmail.trim().lower() &&
+        d.department is string && d.department.size() > 0 && d.department.size() <= 150 &&
+        d.invitedBy is string && d.invitedBy.size() > 0 && d.invitedBy.size() <= 128 &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp && d.updatedAt <= request.time;
+    }
+
+    function isValidQuizAttempt(d, attemptId, userId) {
+      return d.keys().hasAll(['id', 'userId', 'courseId', 'score', 'totalQuestions', 'percentage', 'completedAt']) &&
+        d.keys().hasOnly(['id', 'userId', 'courseId', 'topicId', 'score', 'totalQuestions', 'percentage', 'completedAt']) &&
+        d.id == attemptId &&
+        d.userId == userId &&
+        d.courseId is string && isValidId(d.courseId) &&
+        (!('topicId' in d) || d.topicId == null || (d.topicId is string && d.topicId.size() <= 128)) &&
+        d.score is int && d.score >= 0 &&
+        d.totalQuestions is int && d.totalQuestions > 0 && d.totalQuestions <= 500 &&
+        d.score <= d.totalQuestions &&
+        d.percentage is int && d.percentage >= 0 && d.percentage <= 100 &&
+        d.completedAt is timestamp;
+    }
+
+    function isValidBookmark(d, bookmarkId, userId) {
+      return d.keys().hasAll(['id', 'userId', 'questionId', 'courseId', 'savedAt']) &&
+        d.keys().hasOnly(['id', 'userId', 'questionId', 'courseId', 'topicId', 'savedAt']) &&
+        d.id == bookmarkId &&
+        d.userId == userId &&
+        d.questionId is string && isValidId(d.questionId) &&
+        d.courseId is string && isValidId(d.courseId) &&
+        (!('topicId' in d) || d.topicId == null || (d.topicId is string && d.topicId.size() <= 128)) &&
+        d.savedAt is timestamp;
+    }
+
+    function isValidUserStudyNote(d, noteId, userId) {
+      return d.keys().hasAll(['id', 'userId', 'courseId', 'title', 'content', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'userId', 'courseId', 'title', 'content', 'tags', 'createdAt']) &&
+        d.id == noteId &&
+        d.userId == userId &&
+        d.courseId is string && isValidId(d.courseId) &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        d.content is string && d.content.size() > 0 && d.content.size() <= 20000 &&
+        (!('tags' in d) || d.tags == null || (d.tags is list && d.tags.size() <= 20)) &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidAnnouncement(d, docId) {
+      return d.keys().hasAll(['id', 'title', 'content', 'isUrgent', 'isPublished', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'title', 'content', 'message', 'category', 'author', 'isUrgent', 'isPublished', 'createdAt', 'updatedAt']) &&
+        d.id == docId &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        d.content is string && d.content.size() > 0 && d.content.size() <= 5000 &&
+        (!('message' in d) || d.message == null || (d.message is string && d.message.size() <= 5000)) &&
+        (!('category' in d) || d.category == null || (d.category is string && d.category.size() <= 50)) &&
+        (!('author' in d) || d.author == null || (d.author is string && d.author.size() <= 100)) &&
+        d.isUrgent is bool &&
+        d.isPublished is bool &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
+    }
+
+    function isValidCourse(d, docId) {
+      return d.keys().hasAll(['id', 'code', 'title', 'category', 'isPublished', 'createdAt']) &&
+        d.keys().hasOnly([
           'id', 'code', 'title', 'description', 'category', 'iconName',
           'totalQuestions', 'totalNotes', 'isPublished', 'orderIndex',
           'createdAt', 'updatedAt'
         ]) &&
-        data.id == docId && isValidId(data.id) &&
-        data.code is string && data.code.size() > 0 && data.code.size() <= 50 &&
-        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
-        (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 2000)) &&
-        data.category is string && data.category.size() > 0 && data.category.size() <= 100 &&
-        (!('iconName' in data) || data.iconName == null || (data.iconName is string && data.iconName.size() <= 60)) &&
-        (!('totalQuestions' in data) || data.totalQuestions == null || (data.totalQuestions is int && data.totalQuestions >= 0 && data.totalQuestions <= 100000)) &&
-        (!('totalNotes' in data) || data.totalNotes == null || (data.totalNotes is int && data.totalNotes >= 0 && data.totalNotes <= 100000)) &&
-        data.isPublished is bool &&
-        (!('orderIndex' in data) || data.orderIndex == null || (data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 10000)) &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+        d.id == docId &&
+        d.code is string && d.code.size() > 0 && d.code.size() <= 50 &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        (!('description' in d) || d.description == null || (d.description is string && d.description.size() <= 2000)) &&
+        d.category is string && d.category.size() > 0 && d.category.size() <= 100 &&
+        (!('iconName' in d) || d.iconName == null || (d.iconName is string && d.iconName.size() <= 60)) &&
+        (!('totalQuestions' in d) || d.totalQuestions == null || (d.totalQuestions is int && d.totalQuestions >= 0 && d.totalQuestions <= 100000)) &&
+        (!('totalNotes' in d) || d.totalNotes == null || (d.totalNotes is int && d.totalNotes >= 0 && d.totalNotes <= 100000)) &&
+        d.isPublished is bool &&
+        (!('orderIndex' in d) || d.orderIndex == null || (d.orderIndex is int && d.orderIndex >= 0 && d.orderIndex <= 10000)) &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
     }
 
-    function isValidTopic(data, docId) {
-      return data.keys().hasAll(['id', 'courseId', 'title', 'orderIndex', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'courseId', 'title', 'description', 'orderIndex', 'createdAt', 'updatedAt']) &&
-        data.id == docId && isValidId(data.id) &&
-        data.courseId is string && isValidId(data.courseId) &&
-        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
-        (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 2000)) &&
-        data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 10000 &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    function isValidTopic(d, docId) {
+      return d.keys().hasAll(['id', 'courseId', 'title', 'orderIndex', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'courseId', 'title', 'description', 'orderIndex', 'createdAt', 'updatedAt']) &&
+        d.id == docId &&
+        d.courseId is string && isValidId(d.courseId) &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        (!('description' in d) || d.description == null || (d.description is string && d.description.size() <= 2000)) &&
+        d.orderIndex is int && d.orderIndex >= 0 && d.orderIndex <= 10000 &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
     }
 
-    function isValidQuestion(data, docId) {
-      return data.keys().hasAll(['id', 'courseId', 'topicId', 'questionText', 'optionA', 'optionB', 'correctAnswer', 'createdAt']) &&
-        data.keys().hasOnly([
+    function isValidQuestion(d, docId) {
+      return d.keys().hasAll(['id', 'courseId', 'topicId', 'questionText', 'optionA', 'optionB', 'correctAnswer', 'createdAt']) &&
+        d.keys().hasOnly([
           'id', 'courseId', 'topicId', 'questionText',
           'optionA', 'optionB', 'optionC', 'optionD', 'correctAnswer',
           'explanationGeneral', 'explanationA', 'explanationB', 'explanationC', 'explanationD',
           'difficulty', 'isPastExam', 'examYear', 'examType', 'isVerified', 'isPublished',
           'createdAt', 'updatedAt'
         ]) &&
-        data.id == docId && isValidId(data.id) &&
-        data.courseId is string && isValidId(data.courseId) &&
-        data.topicId is string && isValidId(data.topicId) &&
-        data.questionText is string && data.questionText.size() > 0 && data.questionText.size() <= 5000 &&
-        data.optionA is string && data.optionA.size() > 0 && data.optionA.size() <= 1000 &&
-        data.optionB is string && data.optionB.size() > 0 && data.optionB.size() <= 1000 &&
-        (!('optionC' in data) || data.optionC == null || (data.optionC is string && data.optionC.size() <= 1000)) &&
-        (!('optionD' in data) || data.optionD == null || (data.optionD is string && data.optionD.size() <= 1000)) &&
-        data.correctAnswer is string && data.correctAnswer in ['A', 'B', 'C', 'D'] &&
-        (!('explanationGeneral' in data) || data.explanationGeneral == null || (data.explanationGeneral is string && data.explanationGeneral.size() <= 5000)) &&
-        (!('explanationA' in data) || data.explanationA == null || (data.explanationA is string && data.explanationA.size() <= 2000)) &&
-        (!('explanationB' in data) || data.explanationB == null || (data.explanationB is string && data.explanationB.size() <= 2000)) &&
-        (!('explanationC' in data) || data.explanationC == null || (data.explanationC is string && data.explanationC.size() <= 2000)) &&
-        (!('explanationD' in data) || data.explanationD == null || (data.explanationD is string && data.explanationD.size() <= 2000)) &&
-        (!('difficulty' in data) || data.difficulty == null || (data.difficulty is string && data.difficulty.size() <= 30)) &&
-        (!('isPastExam' in data) || data.isPastExam == null || data.isPastExam is bool) &&
-        (!('examYear' in data) || data.examYear == null || (data.examYear is string && data.examYear.size() <= 50)) &&
-        (!('examType' in data) || data.examType == null || (data.examType is string && data.examType.size() <= 50)) &&
-        (!('isVerified' in data) || data.isVerified == null || data.isVerified is bool) &&
-        (!('isPublished' in data) || data.isPublished == null || data.isPublished is bool) &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+        d.id == docId &&
+        d.courseId is string && isValidId(d.courseId) &&
+        d.topicId is string && isValidId(d.topicId) &&
+        d.questionText is string && d.questionText.size() > 0 && d.questionText.size() <= 5000 &&
+        d.optionA is string && d.optionA.size() > 0 && d.optionA.size() <= 1000 &&
+        d.optionB is string && d.optionB.size() > 0 && d.optionB.size() <= 1000 &&
+        (!('optionC' in d) || d.optionC == null || (d.optionC is string && d.optionC.size() <= 1000)) &&
+        (!('optionD' in d) || d.optionD == null || (d.optionD is string && d.optionD.size() <= 1000)) &&
+        d.correctAnswer is string && d.correctAnswer in ['A', 'B', 'C', 'D'] &&
+        (!('explanationGeneral' in d) || d.explanationGeneral == null || (d.explanationGeneral is string && d.explanationGeneral.size() <= 5000)) &&
+        (!('explanationA' in d) || d.explanationA == null || (d.explanationA is string && d.explanationA.size() <= 2000)) &&
+        (!('explanationB' in d) || d.explanationB == null || (d.explanationB is string && d.explanationB.size() <= 2000)) &&
+        (!('explanationC' in d) || d.explanationC == null || (d.explanationC is string && d.explanationC.size() <= 2000)) &&
+        (!('explanationD' in d) || d.explanationD == null || (d.explanationD is string && d.explanationD.size() <= 2000)) &&
+        (!('difficulty' in d) || d.difficulty == null || (d.difficulty is string && d.difficulty.size() <= 30)) &&
+        (!('isPastExam' in d) || d.isPastExam == null || d.isPastExam is bool) &&
+        (!('examYear' in d) || d.examYear == null || (d.examYear is string && d.examYear.size() <= 50)) &&
+        (!('examType' in d) || d.examType == null || (d.examType is string && d.examType.size() <= 50)) &&
+        (!('isVerified' in d) || d.isVerified == null || d.isVerified is bool) &&
+        (!('isPublished' in d) || d.isPublished == null || d.isPublished is bool) &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
     }
 
-    function isValidNote(data, docId) {
-      return data.keys().hasAll(['id', 'courseId', 'topicId', 'title', 'chapterNumber', 'contentMarkdown', 'isPublished', 'createdAt']) &&
-        data.keys().hasOnly([
+    function isValidNote(d, docId) {
+      return d.keys().hasAll(['id', 'courseId', 'topicId', 'title', 'chapterNumber', 'contentMarkdown', 'isPublished', 'createdAt']) &&
+        d.keys().hasOnly([
           'id', 'courseId', 'topicId', 'title', 'chapterNumber',
           'summary', 'keyFormulas', 'contentMarkdown', 'content',
           'isPublished', 'createdAt', 'updatedAt'
         ]) &&
-        data.id == docId && isValidId(data.id) &&
-        data.courseId is string && isValidId(data.courseId) &&
-        data.topicId is string && isValidId(data.topicId) &&
-        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
-        data.chapterNumber is int && data.chapterNumber >= 1 && data.chapterNumber <= 500 &&
-        (!('summary' in data) || data.summary == null || (data.summary is string && data.summary.size() <= 5000)) &&
-        (!('keyFormulas' in data) || data.keyFormulas == null || (data.keyFormulas is string && data.keyFormulas.size() <= 10000)) &&
-        data.contentMarkdown is string && data.contentMarkdown.size() <= 100000 &&
-        (!('content' in data) || data.content == null || (data.content is string && data.content.size() <= 100000)) &&
-        data.isPublished is bool &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+        d.id == docId &&
+        d.courseId is string && isValidId(d.courseId) &&
+        d.topicId is string && isValidId(d.topicId) &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        d.chapterNumber is int && d.chapterNumber >= 1 && d.chapterNumber <= 500 &&
+        (!('summary' in d) || d.summary == null || (d.summary is string && d.summary.size() <= 5000)) &&
+        (!('keyFormulas' in d) || d.keyFormulas == null || (d.keyFormulas is string && d.keyFormulas.size() <= 10000)) &&
+        d.contentMarkdown is string && d.contentMarkdown.size() <= 100000 &&
+        (!('content' in d) || d.content == null || (d.content is string && d.content.size() <= 100000)) &&
+        d.isPublished is bool &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
     }
 
-    function isValidPastExam(data, docId) {
-      return data.keys().hasAll(['id', 'courseId', 'university', 'academicYear', 'examType', 'title', 'isPublished', 'createdAt']) &&
-        data.keys().hasOnly([
+    function isValidPastExam(d, docId) {
+      return d.keys().hasAll(['id', 'courseId', 'university', 'academicYear', 'examType', 'title', 'isPublished', 'createdAt']) &&
+        d.keys().hasOnly([
           'id', 'courseId', 'university', 'academicYear', 'semester', 'examType',
           'title', 'instructions', 'totalQuestions', 'durationMinutes',
           'isDigitized', 'isVerified', 'documentSummary', 'isPublished',
           'createdAt', 'updatedAt'
         ]) &&
-        data.id == docId && isValidId(data.id) &&
-        data.courseId is string && isValidId(data.courseId) &&
-        data.university is string && data.university.size() > 0 && data.university.size() <= 150 &&
-        data.academicYear is string && data.academicYear.size() > 0 && data.academicYear.size() <= 50 &&
-        (!('semester' in data) || data.semester == null || (data.semester is string && data.semester.size() <= 50)) &&
-        data.examType is string && data.examType.size() > 0 && data.examType.size() <= 50 &&
-        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
-        (!('instructions' in data) || data.instructions == null || (data.instructions is string && data.instructions.size() <= 5000)) &&
-        (!('totalQuestions' in data) || data.totalQuestions == null || (data.totalQuestions is int && data.totalQuestions >= 0 && data.totalQuestions <= 1000)) &&
-        (!('durationMinutes' in data) || data.durationMinutes == null || (data.durationMinutes is int && data.durationMinutes > 0 && data.durationMinutes <= 600)) &&
-        (!('isDigitized' in data) || data.isDigitized == null || data.isDigitized is bool) &&
-        (!('isVerified' in data) || data.isVerified == null || data.isVerified is bool) &&
-        (!('documentSummary' in data) || data.documentSummary == null || (data.documentSummary is string && data.documentSummary.size() <= 5000)) &&
-        data.isPublished is bool &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+        d.id == docId &&
+        d.courseId is string && isValidId(d.courseId) &&
+        d.university is string && d.university.size() > 0 && d.university.size() <= 150 &&
+        d.academicYear is string && d.academicYear.size() > 0 && d.academicYear.size() <= 50 &&
+        (!('semester' in d) || d.semester == null || (d.semester is string && d.semester.size() <= 50)) &&
+        d.examType is string && d.examType.size() > 0 && d.examType.size() <= 50 &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        (!('instructions' in d) || d.instructions == null || (d.instructions is string && d.instructions.size() <= 5000)) &&
+        (!('totalQuestions' in d) || d.totalQuestions == null || (d.totalQuestions is int && d.totalQuestions >= 0 && d.totalQuestions <= 1000)) &&
+        (!('durationMinutes' in d) || d.durationMinutes == null || (d.durationMinutes is int && d.durationMinutes > 0 && d.durationMinutes <= 600)) &&
+        (!('isDigitized' in d) || d.isDigitized == null || d.isDigitized is bool) &&
+        (!('isVerified' in d) || d.isVerified == null || d.isVerified is bool) &&
+        (!('documentSummary' in d) || d.documentSummary == null || (d.documentSummary is string && d.documentSummary.size() <= 5000)) &&
+        d.isPublished is bool &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
     }
 
-    function isValidAccessCode(data, codeId) {
-      return data.keys().hasAll(['code', 'createdAt', 'expiresAt', 'createdByAdminId', 'isRedeemed', 'note']) &&
-        data.keys().hasOnly([
+    function isValidAccessCode(d, codeId) {
+      return d.keys().hasAll(['code', 'createdAt', 'expiresAt', 'createdByAdminId', 'isRedeemed', 'note']) &&
+        d.keys().hasOnly([
           'code', 'createdAt', 'updatedAt', 'expiresAt', 'createdByAdminId',
           'isRedeemed', 'redeemedByUserId', 'redeemedByEmail', 'redeemedAt', 'note'
         ]) &&
-        data.code == codeId && isValidId(data.code) &&
-        data.createdAt is timestamp &&
-        (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is timestamp && data.updatedAt <= request.time)) &&
-        data.expiresAt is timestamp &&
-        data.createdByAdminId is string && isValidId(data.createdByAdminId) &&
-        data.isRedeemed is bool &&
-        (!('redeemedByUserId' in data) || data.redeemedByUserId == null || (data.redeemedByUserId is string && data.redeemedByUserId.size() <= 128)) &&
-        (!('redeemedByEmail' in data) || data.redeemedByEmail == null || (data.redeemedByEmail is string && data.redeemedByEmail.size() <= 150)) &&
-        (!('redeemedAt' in data) || data.redeemedAt == null || (data.redeemedAt is timestamp && data.redeemedAt <= request.time)) &&
-        data.note is string && data.note.size() <= 300;
+        d.code == codeId &&
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time)) &&
+        d.expiresAt is timestamp &&
+        d.createdByAdminId is string && isValidId(d.createdByAdminId) &&
+        d.isRedeemed is bool &&
+        (!('redeemedByUserId' in d) || d.redeemedByUserId == null || (d.redeemedByUserId is string && d.redeemedByUserId.size() <= 128)) &&
+        (!('redeemedByEmail' in d) || d.redeemedByEmail == null || (d.redeemedByEmail is string && d.redeemedByEmail.size() <= 150)) &&
+        (!('redeemedAt' in d) || d.redeemedAt == null || (d.redeemedAt is timestamp && d.redeemedAt <= request.time)) &&
+        d.note is string && d.note.size() <= 300;
     }
 
     // User profiles & student registrations (strict owner/admin zero-trust isolation)
@@ -328,98 +429,68 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isSignedIn() &&
         isValidId(userId) &&
-        isValidUserProfile(incoming(), userId) &&
-        isValidCreateTimestamp(incoming().createdAt) && (
-          (isOwner(userId) &&
-           incoming().role == 'STUDENT' &&
-           incoming().isPremium == false &&
-           (!('activationCode' in incoming()) || incoming().activationCode == '') &&
-           (!('email' in request.auth.token) ||
-            !(request.auth.token.email is string) ||
-            request.auth.token.email.size() <= 3 ||
-            incoming().email.trim().lower() == request.auth.token.email.trim().lower())) ||
+        isValidUserProfile(request.resource.data, userId) &&
+        isValidCreateTimestamp(request.resource.data.createdAt) && (
+          canOwnerCreateUser(userId, request.resource.data) ||
           isAdmin()
         );
       allow update: if isSignedIn() &&
         isValidId(userId) &&
-        isValidUserProfile(incoming(), userId) &&
-        isValidUpdateCreatedAt(incoming()) && (
-          (isOwner(userId) &&
-           (!('userId' in existing()) || existing().userId == null || incoming().userId == existing().userId) &&
-           (!('email' in existing()) || existing().email == null || existing().email == '' || incoming().email == existing().email) &&
-           (('role' in existing() && existing().role in ['STUDENT', 'ADMIN', 'SUPER_ADMIN']) ? incoming().role == existing().role : incoming().role == 'STUDENT') && (
-             // Case 1: Normal profile/stats update without escalating premium status
-             ((('isPremium' in existing() && existing().isPremium is bool) ? incoming().isPremium == existing().isPremium : incoming().isPremium == false) &&
-              (((!('activationCode' in existing()) || existing().activationCode == null) && (!('activationCode' in incoming()) || incoming().activationCode == null || incoming().activationCode == '')) ||
-               ('activationCode' in existing() && existing().activationCode is string && 'activationCode' in incoming() && incoming().activationCode == existing().activationCode))) ||
-             // Case 2: Atomic access-code redemption transaction (verifies code doc transitions from unredeemed -> redeemed by caller)
-             (incoming().isPremium == true &&
-              incoming().activationCode is string &&
-              isValidId(incoming().activationCode) &&
-              exists(/databases/$(database)/documents/access_codes/$(incoming().activationCode)) &&
-              get(/databases/$(database)/documents/access_codes/$(incoming().activationCode)).data.isRedeemed == false &&
-              get(/databases/$(database)/documents/access_codes/$(incoming().activationCode)).data.expiresAt > request.time &&
-              getAfter(/databases/$(database)/documents/access_codes/$(incoming().activationCode)).data.isRedeemed == true &&
-              getAfter(/databases/$(database)/documents/access_codes/$(incoming().activationCode)).data.redeemedByUserId == request.auth.uid)
-           )) ||
-          (isAdmin() &&
-           (!isProtectedBootstrappedUserDoc(existing()) ||
-            isBootstrappedAdmin() ||
-            hasAdminRoleClaim() ||
-            (incoming().role in ['ADMIN', 'SUPER_ADMIN'] &&
-             incoming().email.trim().lower() == existing().email.trim().lower())))
+        isValidUserProfile(request.resource.data, userId) &&
+        isValidUpdateCreatedAt(request.resource.data, resource.data) && (
+          canOwnerUpdateUser(userId, request.resource.data, resource.data) ||
+          canAdminUpdateUser(request.resource.data, resource.data)
         );
       allow delete: if isSignedIn() &&
-        isValidId(userId) &&
-        isAdmin() &&
         request.auth.uid != userId &&
-        (!isProtectedBootstrappedUserDoc(existing()) ||
-         isBootstrappedAdmin() ||
-         hasAdminRoleClaim());
+        isValidId(userId) && (
+          isPrimaryAdmin() ||
+          (isAdmin() && !isProtectedBootstrappedUserDoc(resource.data))
+        );
 
       // Quiz attempts subcollection
       match /quiz_attempts/{attemptId} {
-        allow get: if isValidId(userId) && isValidId(attemptId) && (isOwner(userId) || isAdmin());
-        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
-        allow create: if isValidId(userId) && isValidId(attemptId) &&
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(attemptId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isSignedIn() && isValidId(userId) && isValidId(attemptId) &&
           (isOwner(userId) || isAdmin()) &&
-          isValidQuizAttempt(incoming(), attemptId, userId) &&
-          isValidCreateTimestamp(incoming().completedAt);
-        allow update: if isValidId(userId) && isValidId(attemptId) &&
+          isValidQuizAttempt(request.resource.data, attemptId, userId) &&
+          isValidCreateTimestamp(request.resource.data.completedAt);
+        allow update: if isSignedIn() && isValidId(userId) && isValidId(attemptId) &&
           (isOwner(userId) || isAdmin()) &&
-          isValidQuizAttempt(incoming(), attemptId, userId) &&
-          incoming().completedAt == existing().completedAt;
-        allow delete: if isValidId(userId) && isValidId(attemptId) && (isOwner(userId) || isAdmin());
+          isValidQuizAttempt(request.resource.data, attemptId, userId) &&
+          request.resource.data.completedAt == resource.data.completedAt;
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(attemptId) && (isOwner(userId) || isAdmin());
       }
 
       // Bookmarks subcollection
       match /bookmarks/{bookmarkId} {
-        allow get: if isValidId(userId) && isValidId(bookmarkId) && (isOwner(userId) || isAdmin());
-        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
-        allow create: if isValidId(userId) && isValidId(bookmarkId) &&
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(bookmarkId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isSignedIn() && isValidId(userId) && isValidId(bookmarkId) &&
           (isOwner(userId) || isAdmin()) &&
-          isValidBookmark(incoming(), bookmarkId, userId) &&
-          isValidCreateTimestamp(incoming().savedAt);
-        allow update: if isValidId(userId) && isValidId(bookmarkId) &&
+          isValidBookmark(request.resource.data, bookmarkId, userId) &&
+          isValidCreateTimestamp(request.resource.data.savedAt);
+        allow update: if isSignedIn() && isValidId(userId) && isValidId(bookmarkId) &&
           (isOwner(userId) || isAdmin()) &&
-          isValidBookmark(incoming(), bookmarkId, userId) &&
-          incoming().savedAt == existing().savedAt;
-        allow delete: if isValidId(userId) && isValidId(bookmarkId) && (isOwner(userId) || isAdmin());
+          isValidBookmark(request.resource.data, bookmarkId, userId) &&
+          request.resource.data.savedAt == resource.data.savedAt;
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(bookmarkId) && (isOwner(userId) || isAdmin());
       }
 
       // Personal study notes subcollection
       match /notes/{noteId} {
-        allow get: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
-        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
-        allow create: if isValidId(userId) && isValidId(noteId) &&
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isSignedIn() && isValidId(userId) && isValidId(noteId) &&
           (isOwner(userId) || isAdmin()) &&
-          isValidUserStudyNote(incoming(), noteId, userId) &&
-          isValidCreateTimestamp(incoming().createdAt);
-        allow update: if isValidId(userId) && isValidId(noteId) &&
+          isValidUserStudyNote(request.resource.data, noteId, userId) &&
+          isValidCreateTimestamp(request.resource.data.createdAt);
+        allow update: if isSignedIn() && isValidId(userId) && isValidId(noteId) &&
           (isOwner(userId) || isAdmin()) &&
-          isValidUserStudyNote(incoming(), noteId, userId) &&
-          isValidUpdateCreatedAt(incoming());
-        allow delete: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+          isValidUserStudyNote(request.resource.data, noteId, userId) &&
+          isValidUpdateCreatedAt(request.resource.data, resource.data);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
       }
     }
 
@@ -430,8 +501,8 @@ service cloud.firestore {
         isAdmin()
       );
       allow list: if isAdmin();
-      allow create: if isSignedIn() && isValidEmailDocId(inviteEmail) && isValidAdminInvite(incoming(), inviteEmail) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
-      allow update: if isSignedIn() && isValidEmailDocId(inviteEmail) && isValidAdminInvite(incoming(), inviteEmail) && isValidUpdateCreatedAt(incoming()) && isAdmin();
+      allow create: if isSignedIn() && isValidEmailDocId(inviteEmail) && isAdmin() && isValidAdminInvite(request.resource.data, inviteEmail) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow update: if isSignedIn() && isValidEmailDocId(inviteEmail) && isAdmin() && isValidAdminInvite(request.resource.data, inviteEmail) && isValidUpdateCreatedAt(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidEmailDocId(inviteEmail) && isAdmin();
     }
 
@@ -439,8 +510,8 @@ service cloud.firestore {
     match /announcements/{announcementId} {
       allow get: if isSignedIn() && isValidId(announcementId);
       allow list: if isSignedIn();
-      allow create: if isSignedIn() && isValidId(announcementId) && isValidAnnouncement(incoming(), announcementId) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
-      allow update: if isSignedIn() && isValidId(announcementId) && isValidAnnouncement(incoming(), announcementId) && isValidUpdateCreatedAt(incoming()) && isAdmin();
+      allow create: if isSignedIn() && isValidId(announcementId) && isAdmin() && isValidAnnouncement(request.resource.data, announcementId) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow update: if isSignedIn() && isValidId(announcementId) && isAdmin() && isValidAnnouncement(request.resource.data, announcementId) && isValidUpdateCreatedAt(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidId(announcementId) && isAdmin();
     }
 
@@ -448,8 +519,8 @@ service cloud.firestore {
     match /courses/{courseId} {
       allow get: if isSignedIn() && isValidId(courseId);
       allow list: if isSignedIn();
-      allow create: if isSignedIn() && isValidId(courseId) && isValidCourse(incoming(), courseId) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
-      allow update: if isSignedIn() && isValidId(courseId) && isValidCourse(incoming(), courseId) && isValidUpdateCreatedAt(incoming()) && isAdmin();
+      allow create: if isSignedIn() && isValidId(courseId) && isAdmin() && isValidCourse(request.resource.data, courseId) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow update: if isSignedIn() && isValidId(courseId) && isAdmin() && isValidCourse(request.resource.data, courseId) && isValidUpdateCreatedAt(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidId(courseId) && isAdmin();
     }
 
@@ -457,8 +528,8 @@ service cloud.firestore {
     match /topics/{topicId} {
       allow get: if isSignedIn() && isValidId(topicId);
       allow list: if isSignedIn();
-      allow create: if isSignedIn() && isValidId(topicId) && isValidTopic(incoming(), topicId) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
-      allow update: if isSignedIn() && isValidId(topicId) && isValidTopic(incoming(), topicId) && isValidUpdateCreatedAt(incoming()) && isAdmin();
+      allow create: if isSignedIn() && isValidId(topicId) && isAdmin() && isValidTopic(request.resource.data, topicId) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow update: if isSignedIn() && isValidId(topicId) && isAdmin() && isValidTopic(request.resource.data, topicId) && isValidUpdateCreatedAt(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidId(topicId) && isAdmin();
     }
 
@@ -466,8 +537,8 @@ service cloud.firestore {
     match /questions/{questionId} {
       allow get: if isSignedIn() && isValidId(questionId);
       allow list: if isSignedIn();
-      allow create: if isSignedIn() && isValidId(questionId) && isValidQuestion(incoming(), questionId) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
-      allow update: if isSignedIn() && isValidId(questionId) && isValidQuestion(incoming(), questionId) && isValidUpdateCreatedAt(incoming()) && isAdmin();
+      allow create: if isSignedIn() && isValidId(questionId) && isAdmin() && isValidQuestion(request.resource.data, questionId) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow update: if isSignedIn() && isValidId(questionId) && isAdmin() && isValidQuestion(request.resource.data, questionId) && isValidUpdateCreatedAt(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidId(questionId) && isAdmin();
     }
 
@@ -475,8 +546,8 @@ service cloud.firestore {
     match /notes/{noteId} {
       allow get: if isSignedIn() && isValidId(noteId);
       allow list: if isSignedIn();
-      allow create: if isSignedIn() && isValidId(noteId) && isValidNote(incoming(), noteId) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
-      allow update: if isSignedIn() && isValidId(noteId) && isValidNote(incoming(), noteId) && isValidUpdateCreatedAt(incoming()) && isAdmin();
+      allow create: if isSignedIn() && isValidId(noteId) && isAdmin() && isValidNote(request.resource.data, noteId) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow update: if isSignedIn() && isValidId(noteId) && isAdmin() && isValidNote(request.resource.data, noteId) && isValidUpdateCreatedAt(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidId(noteId) && isAdmin();
     }
 
@@ -484,8 +555,8 @@ service cloud.firestore {
     match /past_exams/{examId} {
       allow get: if isSignedIn() && isValidId(examId);
       allow list: if isSignedIn();
-      allow create: if isSignedIn() && isValidId(examId) && isValidPastExam(incoming(), examId) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
-      allow update: if isSignedIn() && isValidId(examId) && isValidPastExam(incoming(), examId) && isValidUpdateCreatedAt(incoming()) && isAdmin();
+      allow create: if isSignedIn() && isValidId(examId) && isAdmin() && isValidPastExam(request.resource.data, examId) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow update: if isSignedIn() && isValidId(examId) && isAdmin() && isValidPastExam(request.resource.data, examId) && isValidUpdateCreatedAt(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidId(examId) && isAdmin();
     }
 
@@ -493,31 +564,12 @@ service cloud.firestore {
     match /access_codes/{code} {
       allow get: if isSignedIn() && isValidId(code);
       allow list: if isAdmin();
-      allow create: if isSignedIn() && isValidId(code) && isValidAccessCode(incoming(), code) && isValidCreateTimestamp(incoming().createdAt) && isAdmin();
+      allow create: if isSignedIn() && isValidId(code) && isAdmin() && isValidAccessCode(request.resource.data, code) && isValidCreateTimestamp(request.resource.data.createdAt);
       allow update: if isSignedIn() &&
         isValidId(code) &&
-        isValidAccessCode(incoming(), code) &&
-        isValidUpdateCreatedAt(incoming()) && (
-          (existing().isRedeemed == false &&
-           existing().expiresAt > request.time &&
-           incoming().isRedeemed == true &&
-           incoming().redeemedByUserId == request.auth.uid &&
-           (!('email' in request.auth.token) ||
-            !(request.auth.token.email is string) ||
-            request.auth.token.email.size() <= 3 ||
-            (incoming().redeemedByEmail is string &&
-             incoming().redeemedByEmail.trim().lower() == request.auth.token.email.trim().lower())) &&
-           existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-           getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.activationCode == code &&
-           getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.isPremium == true &&
-           incoming().expiresAt == existing().expiresAt &&
-           incoming().createdByAdminId == existing().createdByAdminId &&
-           incoming().note == existing().note &&
-           incoming().diff(existing()).affectedKeys().hasOnly([
-             'isRedeemed', 'redeemedByUserId', 'redeemedByEmail', 'redeemedAt'
-           ]) &&
-           incoming().redeemedAt is timestamp &&
-           incoming().redeemedAt <= request.time) ||
+        isValidAccessCode(request.resource.data, code) &&
+        isValidUpdateCreatedAt(request.resource.data, resource.data) && (
+          canStudentRedeemAccessCode(code, request.resource.data, resource.data) ||
           isAdmin()
         );
       allow delete: if isSignedIn() && isValidId(code) && isAdmin();

@@ -334,6 +334,9 @@ interface AnnouncementDao {
 
   @Query("DELETE FROM announcements WHERE id NOT IN (:validIds)")
   suspend fun deleteAnnouncementsNotIn(validIds: List<String>)
+
+  @Query("DELETE FROM announcements")
+  suspend fun deleteAllAnnouncements()
 }
 
 @Dao
@@ -379,5 +382,8 @@ interface AccessCodeDao {
 
   @Query("DELETE FROM access_codes WHERE code NOT IN (:validCodes)")
   suspend fun deleteAccessCodesNotIn(validCodes: List<String>)
+
+  @Query("DELETE FROM access_codes")
+  suspend fun deleteAllAccessCodes()
 }
 

@@ -687,26 +687,30 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
               onRunWriteTest = { viewModel.runLiveAdminWriteTest() },
               onClearAdminError = { viewModel.clearLastAdminError() },
               onBackClick = { viewModel.navigateBack() },
-              onSaveCourse = { course, onResult -> viewModel.adminSaveCourse(course, onResult) },
+              onSaveCourse = { course, onResult -> viewModel.adminSaveCourse(course, onResult = onResult) },
               onDeleteCourse = { viewModel.adminDeleteCourse(it) },
-              onSaveQuestion = { question, onResult -> viewModel.adminSaveQuestion(question, onResult) },
+              onSaveQuestion = { question, onResult -> viewModel.adminSaveQuestion(question, onResult = onResult) },
               onDeleteQuestion = { viewModel.adminDeleteQuestion(it) },
-              onSaveNote = { note, onResult -> viewModel.adminSaveNote(note, onResult) },
+              onSaveNote = { note, onResult -> viewModel.adminSaveNote(note, onResult = onResult) },
               onDeleteNote = { viewModel.adminDeleteNote(it) },
-              onSaveTopic = { topic, onResult -> viewModel.adminSaveTopic(topic, onResult) },
+              onSaveTopic = { topic, onResult -> viewModel.adminSaveTopic(topic, onResult = onResult) },
               onDeleteTopic = { viewModel.adminDeleteTopic(it) },
-              onSavePastExam = { exam, onResult -> viewModel.adminSavePastExam(exam, onResult) },
+              onSavePastExam = { exam, onResult -> viewModel.adminSavePastExam(exam, onResult = onResult) },
               onDeletePastExam = { viewModel.adminDeletePastExam(it) },
               onPublishAnnouncement = { t, m, c, u, onResult ->
                 viewModel.adminPublishAnnouncement(t, m, c, u, onResult)
               },
               onResetSeedData = { viewModel.adminResetData() },
               onUpdateUserRole = { userId, role -> viewModel.updateUserRole(userId, role) },
-              onCreateAdmin = { name, email, pass, dept -> viewModel.createAdmin(name, email, pass, dept) },
-              onPromoteEmail = { email -> viewModel.promoteUserByEmail(email) },
+              onCreateAdmin = { name, email, pass, dept, onResult ->
+                viewModel.createAdmin(name, email, pass, dept, onResult)
+              },
+              onPromoteEmail = { email, onResult ->
+                viewModel.promoteUserByEmail(email, onResult)
+              },
               onDeleteAnnouncement = { viewModel.adminDeleteAnnouncement(it) },
               onGenerateCode = { note, format, customCode, onResult ->
-                viewModel.generateAccessCode(note, format, customCode, onResult)
+                viewModel.generateAccessCodeWithStatus(note, format, customCode, onResult)
               },
               onDeleteCode = { code -> viewModel.deleteAccessCode(code) },
               onSyncCloud = { viewModel.syncNow() },

@@ -121,10 +121,10 @@ fun AdminPortalScreen(
   onPublishAnnouncement: (String, String, String, Boolean, (Boolean, String?) -> Unit) -> Unit,
   onResetSeedData: () -> Unit,
   onUpdateUserRole: (String, String) -> Unit,
-  onCreateAdmin: (String, String, String, String) -> Unit,
-  onPromoteEmail: (String) -> Unit = {},
+  onCreateAdmin: (String, String, String, String, (Boolean, String?) -> Unit) -> Unit,
+  onPromoteEmail: (String, (Boolean, String?) -> Unit) -> Unit = { _, cb -> cb(true, null) },
   onDeleteAnnouncement: (String) -> Unit = {},
-  onGenerateCode: (String, String, String?, (String) -> Unit) -> Unit = { _, _, _, _ -> },
+  onGenerateCode: (String, String, String?, (String, String?) -> Unit) -> Unit = { _, _, _, _ -> },
   onDeleteCode: (String) -> Unit = {},
   onSyncCloud: () -> Unit = {},
   isSyncing: Boolean = false,
@@ -399,7 +399,7 @@ fun AdminPortalScreen(
       )
       6 -> AdminAnnouncementsTab(announcements, { showNewAnnouncementDialog = true }, onDeleteAnnouncement)
       7 -> AdminStudentsTab(allUsers, { showNewAdminDialog = true }, onUpdateUserRole, onPromoteEmail)
-      8 -> AdminAccessCodesTab(accessCodes, lastAdminError, onGenerateCode, onDeleteCode)
+      8 -> AdminAccessCodesTab(accessCodes, onGenerateCode, onDeleteCode)
     }
       }
     }
@@ -637,9 +637,10 @@ fun AdminPortalScreen(
     var adminEmail by remember { mutableStateOf("") }
     var adminDept by remember { mutableStateOf("Academic Directorate") }
     var validationError by remember { mutableStateOf<String?>(null) }
+    var isSaving by remember { mutableStateOf(false) }
 
     AlertDialog(
-      onDismissRequest = { showNewAdminDialog = false },
+      onDismissRequest = { if (!isSaving) showNewAdminDialog = false },
       title = { Text("Invite / Add Administrator") },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -648,35 +649,69 @@ fun AdminPortalScreen(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
           )
-          OutlinedTextField(value = adminName, onValueChange = { adminName = it; validationError = null }, label = { Text("Full Name") }, singleLine = true)
-          OutlinedTextField(value = adminEmail, onValueChange = { adminEmail = it; validationError = null }, label = { Text("Google Email Address") }, singleLine = true)
-          OutlinedTextField(value = adminDept, onValueChange = { adminDept = it; validationError = null }, label = { Text("Department / Directorate") }, singleLine = true)
+          OutlinedTextField(
+            value = adminName,
+            onValueChange = { adminName = it; validationError = null },
+            label = { Text("Full Name") },
+            singleLine = true,
+            enabled = !isSaving
+          )
+          OutlinedTextField(
+            value = adminEmail,
+            onValueChange = { adminEmail = it; validationError = null },
+            label = { Text("Google Email Address") },
+            singleLine = true,
+            enabled = !isSaving
+          )
+          OutlinedTextField(
+            value = adminDept,
+            onValueChange = { adminDept = it; validationError = null },
+            label = { Text("Department / Directorate") },
+            singleLine = true,
+            enabled = !isSaving
+          )
           if (!validationError.isNullOrBlank()) {
-            Text(
-              text = validationError!!,
-              color = MaterialTheme.colorScheme.error,
-              style = MaterialTheme.typography.bodySmall
-            )
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(8.dp),
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Text(
+                text = validationError!!,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(10.dp)
+              )
+            }
           }
         }
       },
       confirmButton = {
         Button(
+          enabled = !isSaving,
           onClick = {
             val trimmedEmail = adminEmail.trim()
             if (!android.util.Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()) {
               validationError = "Please enter a valid Google email address."
             } else {
-              onCreateAdmin(adminName.trim(), trimmedEmail, "", adminDept.trim())
-              showNewAdminDialog = false
+              isSaving = true
+              validationError = null
+              onCreateAdmin(adminName.trim(), trimmedEmail, "", adminDept.trim()) { success, errMsg ->
+                isSaving = false
+                if (success) {
+                  showNewAdminDialog = false
+                } else {
+                  validationError = errMsg ?: "Failed to save admin invite to cloud database."
+                }
+              }
             }
           }
         ) {
-          Text("Save Admin Invite")
+          Text(if (isSaving) "Saving..." else "Save Admin Invite")
         }
       },
       dismissButton = {
-        TextButton(onClick = { showNewAdminDialog = false }) {
+        TextButton(enabled = !isSaving, onClick = { showNewAdminDialog = false }) {
           Text("Cancel")
         }
       }
@@ -1811,10 +1846,12 @@ private fun AdminStudentsTab(
   users: List<UserEntity>,
   onAddAdminClick: () -> Unit,
   onUpdateRole: (String, String) -> Unit,
-  onPromoteEmail: (String) -> Unit
+  onPromoteEmail: (String, (Boolean, String?) -> Unit) -> Unit
 ) {
   var targetEmailInput by remember { mutableStateOf("") }
   var validationError by remember { mutableStateOf<String?>(null) }
+  var promotionStatus by remember { mutableStateOf<String?>(null) }
+  var isPromoting by remember { mutableStateOf(false) }
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
@@ -1866,9 +1903,10 @@ private fun AdminStudentsTab(
           ) {
             OutlinedTextField(
               value = targetEmailInput,
-              onValueChange = { targetEmailInput = it; validationError = null },
+              onValueChange = { targetEmailInput = it; validationError = null; promotionStatus = null },
               placeholder = { Text("e.g. alex.morgan@gmail.com") },
               singleLine = true,
+              enabled = !isPromoting,
               modifier = Modifier.weight(1f),
               shape = RoundedCornerShape(10.dp)
             )
@@ -1879,24 +1917,48 @@ private fun AdminStudentsTab(
                 if (!android.util.Patterns.EMAIL_ADDRESS.matcher(trimmed).matches()) {
                   validationError = "Please enter a valid email address."
                 } else {
+                  isPromoting = true
                   validationError = null
-                  onPromoteEmail(trimmed)
-                  targetEmailInput = ""
+                  promotionStatus = null
+                  onPromoteEmail(trimmed) { success, errMsg ->
+                    isPromoting = false
+                    if (success) {
+                      targetEmailInput = ""
+                      promotionStatus = "Administrator privileges granted for $trimmed."
+                    } else {
+                      validationError = errMsg ?: "Could not promote user in cloud database."
+                    }
+                  }
                 }
               },
-              enabled = targetEmailInput.isNotBlank(),
+              enabled = targetEmailInput.isNotBlank() && !isPromoting,
               shape = RoundedCornerShape(10.dp)
             ) {
-              Text("Make Admin")
+              Text(if (isPromoting) "Saving..." else "Make Admin")
             }
+          }
+          if (!promotionStatus.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+              text = promotionStatus!!,
+              color = SuccessGreen,
+              style = MaterialTheme.typography.bodySmall
+            )
           }
           if (!validationError.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(6.dp))
-            Text(
-              text = validationError!!,
-              color = MaterialTheme.colorScheme.error,
-              style = MaterialTheme.typography.bodySmall
-            )
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(8.dp),
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Text(
+                text = validationError!!,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(10.dp)
+              )
+            }
           }
         }
       }
@@ -1980,8 +2042,7 @@ private fun AdminStudentsTab(
 @Composable
 private fun AdminAccessCodesTab(
   accessCodes: List<AccessCodeEntity>,
-  lastAdminError: String?,
-  onGenerateCode: (note: String, format: String, customCode: String?, onResult: (String) -> Unit) -> Unit,
+  onGenerateCode: (note: String, format: String, customCode: String?, onResult: (String, String?) -> Unit) -> Unit,
   onDeleteCode: (String) -> Unit
 ) {
   val clipboardManager = LocalClipboardManager.current
@@ -1991,6 +2052,7 @@ private fun AdminAccessCodesTab(
   var lastGeneratedCode by remember { mutableStateOf<String?>(null) }
   var isCopied by remember { mutableStateOf(false) }
   var validationError by remember { mutableStateOf<String?>(null) }
+  var isGenerating by remember { mutableStateOf(false) }
 
   val activeCount = accessCodes.count { !it.isRedeemed }
   val redeemedCount = accessCodes.count { it.isRedeemed }
@@ -2127,29 +2189,38 @@ private fun AdminAccessCodesTab(
           Spacer(modifier = Modifier.height(14.dp))
 
           Button(
+            enabled = !isGenerating,
             onClick = {
               val trimmedCustom = customCodeInput.trim()
               if (trimmedCustom.isNotBlank() && trimmedCustom.length != 6) {
                 validationError = "Custom code must be exactly 6 characters (A-Z, 0-9, _ or -)."
                 return@Button
               }
+              isGenerating = true
               validationError = null
-              onGenerateCode(noteInput.ifBlank { "Freshman Semester Pass" }, selectedFormat, trimmedCustom.ifBlank { null }) { gen ->
+              onGenerateCode(noteInput.ifBlank { "Freshman Semester Pass" }, selectedFormat, trimmedCustom.ifBlank { null }) { gen, errMsg ->
+                isGenerating = false
                 val clean = gen.takeIf { it.isNotBlank() }
                 lastGeneratedCode = clean
                 isCopied = false
                 if (clean != null) {
                   customCodeInput = ""
                 } else {
-                  validationError = lastAdminError ?: "Unable to generate access code. Check connection and admin access."
+                  validationError = errMsg ?: "Unable to generate access code. Check connection and admin access."
                 }
               }
             },
             modifier = Modifier.fillMaxWidth().height(48.dp)
           ) {
-            Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Generate Access Code", fontWeight = FontWeight.Bold)
+            if (isGenerating) {
+              CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+              Spacer(modifier = Modifier.width(8.dp))
+              Text("Generating...", fontWeight = FontWeight.Bold)
+            } else {
+              Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(8.dp))
+              Text("Generate Access Code", fontWeight = FontWeight.Bold)
+            }
           }
 
           if (lastGeneratedCode != null) {

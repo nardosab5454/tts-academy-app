@@ -161,14 +161,16 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     } catch (e: Exception) {
       Log.w("FirestoreRepo", "fbUser.reload() failed during admin refresh: ${e.message}")
     }
-    try {
-      fbUser.getIdToken(true).await()
+    val refreshedClaims = try {
+      fbUser.getIdToken(true).await().claims
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       Log.w("FirestoreRepo", "fbUser.getIdToken(true) failed during admin refresh: ${e.message}")
+      emptyMap<String, Any>()
     }
-    val email = fbUser.email?.trim().orEmpty()
+    val tokenEmail = (refreshedClaims["email"] as? String)?.trim().orEmpty()
+    val email = tokenEmail.ifBlank { fbUser.email?.trim().orEmpty() }
     val name = fbUser.displayName?.trim().orEmpty().ifBlank { "TTS Admin" }
     if (email.isNotBlank()) {
       try {
@@ -176,7 +178,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
           userId = fbUser.uid,
           email = email,
           name = name,
-          role = if (isBootstrappedAdminEmail(email)) "ADMIN" else "STUDENT"
+          role = if (isBootstrappedAdminEmail(email) || hasAdminCustomClaim(refreshedClaims)) "ADMIN" else "STUDENT"
         ).onFailure { err ->
           Log.w("FirestoreRepo", "Admin profile repair failed during refresh: ${err.message}")
         }
@@ -314,6 +316,18 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         docRef.get(Source.SERVER).await()
       } catch (e: CancellationException) {
         throw e
+      } catch (e: FirebaseFirestoreException) {
+        if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+          e.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+        ) {
+          throw e
+        }
+        Log.w("FirestoreRepo", "Pre-write server timestamp lookup fell back for ${docRef.path}: ${e.message}")
+        try {
+          docRef.get(Source.DEFAULT).await()
+        } catch (_: Exception) {
+          null
+        }
       } catch (e: Exception) {
         Log.w("FirestoreRepo", "Pre-write timestamp lookup skipped for ${docRef.path}: ${e.message}")
         try {
@@ -506,7 +520,8 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       writeTestError = "Not signed into Firebase Auth."
     )
 
-    val probeId = "diag_${normalizeDocId(fbUser.uid.take(16), "admin")}"
+    val uniqueSuffix = UUID.randomUUID().toString().replace("-", "").take(6)
+    val probeId = "diag_${normalizeDocId(fbUser.uid.take(8), "admin")}_$uniqueSuffix"
     val docRef = db.collection("announcements").document(probeId)
     val writeResult = executeAdminWrite(OperationType.CREATE, docRef.path) {
       val payload = hashMapOf<String, Any>(
@@ -561,7 +576,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     val currentFbUser = auth.currentUser
     val uid = normalizeDocId(currentFbUser?.uid ?: userId, "user")
     val docRef = db.collection("users").document(uid)
-    val cleanEmail = (currentFbUser?.email ?: email).trim().ifBlank { "student@ttsacademy.edu" }.take(150)
+    val tokenClaims = try {
+      currentFbUser?.getIdToken(false)?.await()?.claims ?: emptyMap()
+    } catch (_: Exception) {
+      emptyMap()
+    }
+    val tokenEmail = (tokenClaims["email"] as? String)?.trim()?.takeIf { it.isNotBlank() }
+    val cleanEmail = (tokenEmail ?: currentFbUser?.email ?: email).trim().ifBlank { "student@ttsacademy.edu" }.take(150)
     val cleanName = name.trim().ifBlank { currentFbUser?.displayName ?: "TTS Student" }.take(100)
     val cleanDept = department.trim().ifBlank { "General Freshman Studies" }.take(150)
 
@@ -575,13 +596,9 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         docRef.get(Source.DEFAULT).await()
       }
 
-      val tokenClaims = try {
-        currentFbUser?.getIdToken(false)?.await()?.claims ?: emptyMap()
-      } catch (_: Exception) {
-        emptyMap()
-      }
       val hasClaimAdmin = hasAdminCustomClaim(tokenClaims)
-      val isEmailVerified = isCurrentUserEmailVerified(currentFbUser)
+      val tokenVerified = tokenClaims["email_verified"] as? Boolean
+      val isEmailVerified = tokenVerified == true || isCurrentUserEmailVerified(currentFbUser)
       val isVerifiedBootstrapped = isBootstrappedAdminEmail(cleanEmail) && (currentFbUser == null || isEmailVerified)
       val isInvited = if (!isVerifiedBootstrapped && !hasClaimAdmin) isEmailInvitedAdmin(cleanEmail) else false
       val shouldBeAdmin = hasClaimAdmin || isVerifiedBootstrapped || isInvited || isAdminRole(role)
@@ -934,7 +951,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   suspend fun saveCourse(course: CourseEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(course.id, "C")
     val docRef = db.collection("courses").document(docId)
-    return executeAdminWrite(OperationType.WRITE, docRef.path) {
+    return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val payload = hashMapOf<String, Any>(
         "id" to docId,
         "code" to course.code.trim().ifBlank { "COURSE" }.take(50),
@@ -1016,7 +1033,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   suspend fun saveTopic(topic: TopicEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(topic.id, "T")
     val docRef = db.collection("topics").document(docId)
-    return executeAdminWrite(OperationType.WRITE, docRef.path) {
+    return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val payload = hashMapOf<String, Any>(
         "id" to docId,
         "courseId" to normalizeDocId(topic.courseId, "C"),
@@ -1059,7 +1076,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   suspend fun saveQuestion(q: QuestionEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(q.id, "Q")
     val docRef = db.collection("questions").document(docId)
-    return executeAdminWrite(OperationType.WRITE, docRef.path) {
+    return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val normalizedAnswer = q.correctAnswer.trim().uppercase().takeIf { it in listOf("A", "B", "C", "D") } ?: "A"
       val payload = hashMapOf<String, Any>(
         "id" to docId,
@@ -1118,7 +1135,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   suspend fun saveNote(note: NoteEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(note.id, "NOTE")
     val docRef = db.collection("notes").document(docId)
-    return executeAdminWrite(OperationType.WRITE, docRef.path) {
+    return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val safeMarkdown = note.contentMarkdown.trim().take(100_000)
       val payload = hashMapOf<String, Any>(
         "id" to docId,
@@ -1167,7 +1184,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   suspend fun savePastExam(exam: PastExamEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(exam.id, "EXAM")
     val docRef = db.collection("past_exams").document(docId)
-    return executeAdminWrite(OperationType.WRITE, docRef.path) {
+    return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val payload = hashMapOf<String, Any>(
         "id" to docId,
         "courseId" to normalizeDocId(exam.courseId, "C"),
@@ -1216,10 +1233,10 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     awaitClose { registration.remove() }
   }
 
-  suspend fun saveAccessCode(code: AccessCodeEntity): Result<Unit> {
+  suspend fun saveAccessCode(code: AccessCodeEntity, isNewDocument: Boolean = false): Result<Unit> {
     val docId = normalizeDocId(code.code.uppercase(), "PASS")
     val docRef = db.collection("access_codes").document(docId)
-    return executeAdminWrite(OperationType.WRITE, docRef.path) {
+    return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val adminCreatorId = normalizeDocId(
         auth.currentUser?.uid ?: code.createdByAdminId.ifBlank { "admin_1" },
         "admin"
@@ -1236,7 +1253,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       if (code.redeemedAt != null) {
         payload["redeemedAt"] = Timestamp(java.util.Date(code.redeemedAt))
       }
-      prepareTimestamps(docRef, payload)
+      prepareTimestamps(docRef, payload, isNewDocument = isNewDocument)
       docRef.set(payload).await()
       Unit
     }

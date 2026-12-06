@@ -331,7 +331,9 @@ class FirestoreRepositoryRuleTest : FirestoreEmulatorTestBase() {
       withTimeout(FLOW_TIMEOUT_MS) {
         repository.observeQuizAttempts("dummy_uid").first()
       }
-      fail("Expected IllegalStateException when unauthenticated")
+      fail("Expected PERMISSION_DENIED or IllegalStateException when unauthenticated")
+    } catch (e: FirebaseFirestoreException) {
+      assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, e.code)
     } catch (e: IllegalStateException) {
       assertNotNull(e.message)
     }
