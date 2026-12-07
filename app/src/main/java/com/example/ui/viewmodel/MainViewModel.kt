@@ -179,7 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val roleClaim = (tokenClaims["role"] as? String)?.trim()?.lowercase()
         val hasAdminClaim = roleClaim == "admin" || roleClaim == "super_admin" || (tokenClaims["admin"] as? Boolean) == true
 
-        val profileResult = firestoreRepository.getOrCreateUserProfile(uid, email, name)
+        val profileResult = firestoreRepository.getOrCreateUserProfile(uid, email, name, forceRefreshToken = false)
         profileResult.onSuccess { profile ->
           repository.syncFirebaseUser(
             uid = uid,
@@ -193,8 +193,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           )
           loadUserData(uid)
           val report = repository.syncFromCloudNow()
-          if (repository.isAdminRole(profile.role) || hasAdminClaim) {
-            _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess()
+          if (repository.isAdminRole(profile.role) || hasAdminClaim || repository.isSystemAdminEmail(email)) {
+            _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
           } else {
             _cloudAdminDiagnostic.value = null
           }
@@ -202,7 +202,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("Cloud sync warning: ${report.errors.first()}")
           }
         }.onFailure { err ->
-          val fallbackRole = if (hasAdminClaim || (tokenEmailVerified && repository.isSystemAdminEmail(email))) "ADMIN" else "STUDENT"
+          val existingCachedRole = repository.getUserById(uid)?.role
+          val fallbackRole = when {
+            hasAdminClaim -> "ADMIN"
+            tokenEmailVerified && repository.isSystemAdminEmail(email) -> "ADMIN"
+            repository.isAdminRole(existingCachedRole) -> existingCachedRole ?: "ADMIN"
+            else -> "STUDENT"
+          }
           val localUser = repository.syncFirebaseUser(
             uid = uid,
             email = email,
@@ -214,7 +220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           if (isOnline.value) {
             repository.syncFromCloudNow()
           }
-          _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess()
+          _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
           if (isOnline.value) {
             showMessage("Cloud profile sync failed: ${err.message}")
           }
@@ -235,12 +241,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initJob.join()
         val fbUser = FirebaseAuth.getInstance().currentUser
         if (fbUser == null) {
-          _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess()
+          _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
           if (showStatus) {
-            showMessage("Firebase Google session missing. Please sign out and sign in with Google.")
+            showMessage("Authentication failure: Firebase Google session missing. Please sign out and sign in with Google.")
           }
           return@launch
         }
+
+        try {
+          fbUser.reload().await()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {}
 
         val tokenClaims = try {
           fbUser.getIdToken(true).await().claims
@@ -254,7 +266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val email = tokenEmail ?: fbUser.email ?: currentUser.value?.email ?: ""
         val name = fbUser.displayName ?: currentUser.value?.name ?: "TTS Admin"
         val tokenEmailVerified = (tokenClaims["email_verified"] as? Boolean) == true || fbUser.isEmailVerified
-        val profileResult = firestoreRepository.getOrCreateUserProfile(fbUser.uid, email, name)
+        val profileResult = firestoreRepository.getOrCreateUserProfile(fbUser.uid, email, name, forceRefreshToken = false)
         profileResult.onSuccess { profile ->
           repository.syncFirebaseUser(
             uid = fbUser.uid,
@@ -274,7 +286,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val report = repository.syncFromCloudNow()
-        val diag = firestoreRepository.diagnoseAdminAccess()
+        val diag = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
         _cloudAdminDiagnostic.value = diag
 
         if (showStatus) {
@@ -287,7 +299,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess()
+        _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
         if (showStatus) {
           showMessage("Permission check failed: ${e.message}")
         }
@@ -601,11 +613,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun updateUserRole(userId: String, newRole: String) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       val res = repository.setUserRole(userId, newRole)
       res.onSuccess {
         _lastAdminError.value = null
@@ -636,12 +648,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     department: String,
     onResult: (Boolean, String?) -> Unit = { _, _ -> }
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       val res = repository.createAdminAccount(name, email, password, department)
       res.onSuccess { admin ->
         _lastAdminError.value = null
@@ -658,12 +670,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun promoteUserByEmail(email: String, onResult: (Boolean, String?) -> Unit = { _, _ -> }) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       val res = repository.promoteUserByEmail(email)
       res.onSuccess { user ->
         _lastAdminError.value = null
@@ -969,14 +981,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     customCode: String? = null,
     onResult: (String, String?) -> Unit
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult("", err)
-      return
-    }
-    val admin = currentUser.value
-    val adminId = admin?.id ?: FirebaseAuth.getInstance().currentUser?.uid ?: "admin_1"
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult("", err)
+        return@launch
+      }
+      val admin = currentUser.value
+      val adminId = admin?.id ?: FirebaseAuth.getInstance().currentUser?.uid ?: "admin_1"
       try {
         val newCode = repository.generateAccessCode(adminId, note, format, customCode)
         _lastAdminError.value = null
@@ -994,9 +1006,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun generateQuickAdminAccessCode(onResult: (AccessCodeEntity?) -> Unit) {
-    val admin = currentUser.value
-    val adminId = admin?.id ?: "admin_1"
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(null)
+        return@launch
+      }
+      val admin = currentUser.value
+      val adminId = admin?.id ?: FirebaseAuth.getInstance().currentUser?.uid ?: "admin_1"
       try {
         val newCode = repository.generateAccessCode(adminId, "Permanent Academic Pass", "NUMERIC", null)
         _lastAdminError.value = null
@@ -1014,11 +1031,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun deleteAccessCode(code: String) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.deleteAccessCode(code)
         _lastAdminError.value = null
@@ -1500,33 +1517,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   private fun hasFirebaseCloudSession(): Boolean = FirebaseAuth.getInstance().currentUser != null
 
-  private fun validateAdminCloudSession(): String? {
+  private suspend fun verifyAdminSessionForWrite(): String? {
     val fbUser = FirebaseAuth.getInstance().currentUser
     if (fbUser == null) {
-      val msg = "Google Admin sign-in session expired or missing. Please sign out and sign in with Google."
+      val msg = "Authentication failure: Firebase Google Admin sign-in session is missing or expired. Please sign out and sign in with Google."
       showMessage(msg)
       return msg
     }
-    val diag = _cloudAdminDiagnostic.value
-    val resolvedEmail = fbUser.email?.trim().orEmpty().ifBlank { currentUser.value?.email.orEmpty() }
-    val isAuthorizedAdmin = repository.isAdminRole(currentUser.value?.role) ||
-      repository.isSystemAdminEmail(resolvedEmail) ||
-      diag?.hasAdminClaim == true ||
-      diag?.hasWriteReadyAuth == true ||
-      diag?.isInvitedEmail == true
-    if (!isAuthorizedAdmin) {
-      val msg = "Unauthorized: Administrator permissions required."
+    if (!isOnline.value) {
+      val msg = "Network connectivity error: An active internet connection is required to publish admin changes to Firebase Cloud Firestore."
       showMessage(msg)
       return msg
     }
-    return null
+    val eligibility = firestoreRepository.verifyAdminEligibility(forceRefreshToken = false)
+    if (eligibility.isAuthorizedAdmin) {
+      // Keep local Room profile in sync if cloud admin proof is newer than local cache
+      val local = currentUser.value
+      if (local != null && !repository.isAdminRole(local.role)) {
+        val email = eligibility.email?.takeIf { it.isNotBlank() } ?: fbUser.email ?: local.email
+        repository.syncFirebaseUser(
+          uid = fbUser.uid,
+          email = email,
+          name = fbUser.displayName ?: local.name,
+          role = if (eligibility.userDocRole.equals("SUPER_ADMIN", ignoreCase = true)) "SUPER_ADMIN" else "ADMIN",
+          department = local.department,
+          isPremium = true,
+          studentId = local.studentId,
+          isEmailVerifiedOverride = eligibility.isEmailVerified
+        )
+      }
+      return null
+    }
+    if (eligibility.networkError != null) {
+      val msg = "Network connectivity error: Unable to verify administrator status with Cloud Firestore (${eligibility.networkError}). Check your internet connection and retry."
+      showMessage(msg)
+      return msg
+    }
+    val emailLabel = eligibility.email?.takeIf { it.isNotBlank() } ?: fbUser.email ?: "unknown"
+    val msg = "Missing administrator permissions: Account '$emailLabel' (role=${eligibility.userDocRole}, verified=${eligibility.isEmailVerified}, adminClaim=${eligibility.hasAdminClaim}, invited=${eligibility.isInvitedAdmin}) does not have administrator privileges."
+    showMessage(msg)
+    return msg
   }
-
-  private fun requireAdminCloudSession(): Boolean = validateAdminCloudSession() == null
 
   private suspend fun refreshDiagnosticOnAdminError() {
     try {
-      _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess()
+      _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = true)
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {}
@@ -1538,12 +1573,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     isNewDocument: Boolean = false,
     onResult: (Boolean, String?) -> Unit = { _, _ -> }
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       try {
         repository.saveCourse(course, isNewDocument = isNewDocument)
         _lastAdminError.value = null
@@ -1561,8 +1596,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun adminDeleteCourse(courseId: String) {
-    if (!requireAdminCloudSession()) return
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.deleteCourse(courseId)
         _lastAdminError.value = null
@@ -1582,12 +1620,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     isNewDocument: Boolean = false,
     onResult: (Boolean, String?) -> Unit = { _, _ -> }
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       try {
         repository.saveTopic(topic, isNewDocument = isNewDocument)
         _lastAdminError.value = null
@@ -1605,8 +1643,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun adminDeleteTopic(topicId: String) {
-    if (!requireAdminCloudSession()) return
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.deleteTopic(topicId)
         _lastAdminError.value = null
@@ -1626,12 +1667,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     isNewDocument: Boolean = false,
     onResult: (Boolean, String?) -> Unit = { _, _ -> }
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       try {
         repository.saveQuestion(question, isNewDocument = isNewDocument)
         _lastAdminError.value = null
@@ -1649,8 +1690,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun adminDeleteQuestion(questionId: String) {
-    if (!requireAdminCloudSession()) return
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.deleteQuestion(questionId)
         _lastAdminError.value = null
@@ -1670,12 +1714,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     isNewDocument: Boolean = false,
     onResult: (Boolean, String?) -> Unit = { _, _ -> }
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       try {
         repository.saveNote(note, isNewDocument = isNewDocument)
         _lastAdminError.value = null
@@ -1693,8 +1737,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun adminDeleteNote(noteId: String) {
-    if (!requireAdminCloudSession()) return
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.deleteNote(noteId)
         _lastAdminError.value = null
@@ -1714,12 +1761,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     isNewDocument: Boolean = false,
     onResult: (Boolean, String?) -> Unit = { _, _ -> }
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       try {
         repository.savePastExam(exam, isNewDocument = isNewDocument)
         _lastAdminError.value = null
@@ -1737,8 +1784,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun adminDeletePastExam(examId: String) {
-    if (!requireAdminCloudSession()) return
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.deletePastExam(examId)
         _lastAdminError.value = null
@@ -1760,19 +1810,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     isUrgent: Boolean,
     onResult: (Boolean, String?) -> Unit = { _, _ -> }
   ) {
-    validateAdminCloudSession()?.let { err ->
-      _lastAdminError.value = err
-      onResult(false, err)
-      return
-    }
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
       try {
         val ann = AnnouncementEntity(
           id = "ann_" + UUID.randomUUID().toString().take(8),
           title = title.trim(),
           message = message.trim(),
-          category = category,
-          isUrgent = isUrgent
+          category = category.trim().ifBlank { "GENERAL" },
+          isUrgent = isUrgent,
+          isPublished = true
         )
         repository.saveAnnouncement(ann, isNewDocument = true)
         _lastAdminError.value = null
@@ -1794,9 +1845,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun adminDeleteAnnouncement(id: String) {
-    if (!requireAdminCloudSession()) return
+  fun adminUpdateAnnouncement(
+    announcement: AnnouncementEntity,
+    onResult: (Boolean, String?) -> Unit = { _, _ -> }
+  ) {
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        onResult(false, err)
+        return@launch
+      }
+      try {
+        val updated = announcement.copy(
+          title = announcement.title.trim(),
+          message = announcement.message.trim(),
+          category = announcement.category.trim().ifBlank { "GENERAL" }
+        )
+        repository.saveAnnouncement(updated, isNewDocument = false)
+        _lastAdminError.value = null
+        try {
+          repository.syncFromCloudNow()
+        } catch (syncEx: Exception) {
+          if (syncEx is CancellationException) throw syncEx
+        }
+        showMessage("Announcement '${updated.title}' updated in central cloud database.")
+        onResult(true, null)
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        val msg = e.localizedMessage ?: e.message ?: "Failed to update announcement."
+        _lastAdminError.value = msg
+        showMessage("Failed to update announcement: $msg")
+        onResult(false, msg)
+        launch { refreshDiagnosticOnAdminError() }
+      }
+    }
+  }
+
+  fun adminDeleteAnnouncement(id: String) {
+    viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.deleteAnnouncement(id)
         _lastAdminError.value = null
@@ -1817,8 +1907,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun adminResetData() {
-    if (!requireAdminCloudSession()) return
     viewModelScope.launch {
+      verifyAdminSessionForWrite()?.let { err ->
+        _lastAdminError.value = err
+        return@launch
+      }
       try {
         repository.resetDatabase()
         loadUserData()

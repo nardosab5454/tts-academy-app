@@ -1224,19 +1224,18 @@ class TtsRepository(
     customCode: String? = null
   ): AccessCodeEntity = withContext(Dispatchers.IO) {
     val fbUser = FirebaseAuth.getInstance().currentUser
-      ?: throw IllegalStateException("Please sign in with your Google Admin account to publish access codes.")
+      ?: throw IllegalStateException("Authentication failure: Please sign in with your Google Admin account to publish access codes.")
+    val fs = firestoreRepository ?: throw IllegalStateException("Cloud repository unavailable.")
+    val eligibility = fs.verifyAdminEligibility(forceRefreshToken = false)
     val admin = _currentUser.value
-    val isAuthorizedAdmin = isAdminRole(admin?.role) ||
-      isSystemAdminEmail(fbUser.email ?: "") ||
-      try {
-        val claims = fbUser.getIdToken(false).await().claims
-        val roleClaim = (claims["role"] as? String)?.trim()?.lowercase()
-        roleClaim == "admin" || roleClaim == "super_admin" || (claims["admin"] as? Boolean) == true
-      } catch (_: Exception) {
-        false
-      }
+    val isAuthorizedAdmin = eligibility.isAuthorizedAdmin ||
+      isAdminRole(admin?.role) ||
+      (eligibility.isEmailVerified && isSystemAdminEmail(eligibility.email ?: fbUser.email ?: ""))
     if (!isAuthorizedAdmin) {
-      throw IllegalStateException("Unauthorized: Only system administrators can generate access codes.")
+      if (eligibility.networkError != null) {
+        throw IllegalStateException("Network connectivity error: Unable to verify admin permissions with Firestore (${eligibility.networkError}). Check your internet connection and retry.")
+      }
+      throw IllegalStateException("Missing administrator permissions: Account '${eligibility.email ?: fbUser.email}' is not authorized to generate access codes.")
     }
 
     val finalCode = if (!customCode.isNullOrBlank()) {
@@ -1259,7 +1258,6 @@ class TtsRepository(
       note = note.ifBlank { "Permanent Academic Access Pass" }
     )
 
-    val fs = firestoreRepository ?: throw IllegalStateException("Cloud repository unavailable.")
     val saveRes = fs.saveAccessCode(entity, isNewDocument = customCode.isNullOrBlank())
     if (saveRes.isFailure) {
       throw saveRes.exceptionOrNull() ?: Exception("Failed to publish access code to cloud database.")

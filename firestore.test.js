@@ -1423,11 +1423,39 @@ test("Mixed-case email owner update and full abebewottee admin lifecycle pass cl
       content: "Semester 2 classes start Monday.",
       message: "Semester 2 classes start Monday.",
       category: "GENERAL",
+      author: "abebewottee@gmail.com",
       isUrgent: false,
       isPublished: true,
       createdAt: now,
       updatedAt: now,
     })
   );
+  // Edit announcement preserving createdAt and updating category/urgent/message
+  await assertSucceeds(
+    abebeDb.collection("announcements").doc("ann_full_1").set({
+      id: "ann_full_1",
+      title: "Welcome Back (Updated)",
+      content: "Semester 2 classes start Tuesday at 8:00 AM.",
+      message: "Semester 2 classes start Tuesday at 8:00 AM.",
+      category: "ACADEMIC",
+      author: "abebewottee@gmail.com",
+      isUrgent: true,
+      isPublished: true,
+      createdAt: now,
+      updatedAt: new Date(),
+    })
+  );
+  // Student can read updated announcement (cross-device sync) but cannot edit or delete it
+  await assertSucceeds(aliceDb.collection("announcements").doc("ann_full_1").get());
+  await assertFails(
+    aliceDb.collection("announcements").doc("ann_full_1").update({
+      title: "Hacked Announcement",
+      updatedAt: new Date(),
+    })
+  );
+  await assertFails(aliceDb.collection("announcements").doc("ann_full_1").delete());
+
+  // Admin can delete announcement cleanly
   await assertSucceeds(abebeDb.collection("announcements").doc("ann_full_1").delete());
 });
+

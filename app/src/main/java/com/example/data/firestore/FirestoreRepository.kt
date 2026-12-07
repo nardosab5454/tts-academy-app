@@ -39,6 +39,42 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+enum class CloudErrorCategory(val label: String) {
+  AUTHENTICATION_FAILURE("Authentication Error"),
+  MISSING_ADMIN_PERMISSIONS("Missing Admin Permissions"),
+  SECURITY_RULE_REJECTION("Firestore Security Rule Rejection"),
+  NETWORK_CONNECTIVITY("Network Connectivity Error"),
+  INVALID_DOCUMENT_DATA("Invalid Document Data"),
+  UNKNOWN("Cloud Error")
+}
+
+class CloudWriteException(
+  val category: CloudErrorCategory,
+  override val message: String,
+  cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
+data class AdminEligibilityResult(
+  val isAuthenticated: Boolean,
+  val uid: String? = null,
+  val email: String? = null,
+  val isEmailVerified: Boolean = false,
+  val hasAdminClaim: Boolean = false,
+  val isPrimaryAdminEmail: Boolean = false,
+  val hasAdminUserDoc: Boolean = false,
+  val isInvitedAdmin: Boolean = false,
+  val userDocRole: String = "UNKNOWN",
+  val networkError: String? = null
+) {
+  val isAuthorizedAdmin: Boolean
+    get() = isAuthenticated && (
+      hasAdminClaim ||
+        (isPrimaryAdminEmail && isEmailVerified) ||
+        hasAdminUserDoc ||
+        (isInvitedAdmin && isEmailVerified)
+    )
+}
+
 data class CloudAdminDiagnostic(
   val signedInUid: String? = null,
   val signedInEmail: String? = null,
@@ -104,9 +140,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
   }
 
-  private fun isBootstrappedAdminEmail(email: String): Boolean {
-    val clean = email.trim().lowercase()
-    return clean == "spikenarrd@gmail.com" || clean == "abebewottee@gmail.com"
+  private fun isBootstrappedAdminEmail(email: String): Boolean = isPrimaryAdminEmail(email)
+
+  companion object {
+    fun isPrimaryAdminEmail(email: String?): Boolean {
+      val clean = email?.trim()?.lowercase() ?: return false
+      return clean == "spikenarrd@gmail.com" || clean == "abebewottee@gmail.com"
+    }
   }
 
   private fun isAdminRole(role: String?): Boolean {
@@ -154,8 +194,9 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     }
   }
 
-  private suspend fun refreshAdminAuthAndProfile() {
-    val fbUser = auth.currentUser ?: return
+  private suspend fun refreshAdminAuthAndProfile(): AdminEligibilityResult {
+    val fbUser = auth.currentUser
+      ?: return AdminEligibilityResult(isAuthenticated = false)
     try {
       fbUser.reload().await()
     } catch (e: CancellationException) {
@@ -180,7 +221,8 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
           userId = fbUser.uid,
           email = email,
           name = name,
-          role = if (isBootstrappedAdminEmail(email) || hasAdminCustomClaim(refreshedClaims)) "ADMIN" else "STUDENT"
+          role = if (isBootstrappedAdminEmail(email) || hasAdminCustomClaim(refreshedClaims)) "ADMIN" else "STUDENT",
+          forceRefreshToken = false
         ).onFailure { err ->
           Log.w("FirestoreRepo", "Admin profile repair failed during refresh: ${err.message}")
         }
@@ -190,6 +232,75 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         Log.w("FirestoreRepo", "Unexpected error repairing admin profile: ${e.message}")
       }
     }
+    return verifyAdminEligibility(forceRefreshToken = false)
+  }
+
+  suspend fun verifyAdminEligibility(forceRefreshToken: Boolean = false): AdminEligibilityResult = withContext(Dispatchers.IO) {
+    val fbUser = auth.currentUser
+      ?: return@withContext AdminEligibilityResult(isAuthenticated = false)
+
+    val initialClaims = try {
+      fbUser.getIdToken(forceRefreshToken).await().claims
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyMap<String, Any>()
+    }
+
+    val claims = if (!forceRefreshToken && !hasAdminCustomClaim(initialClaims)) {
+      try {
+        fbUser.getIdToken(true).await().claims
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        initialClaims
+      }
+    } else {
+      initialClaims
+    }
+
+    val tokenEmail = (claims["email"] as? String)?.trim().orEmpty()
+    val email = tokenEmail.ifBlank { fbUser.email?.trim().orEmpty() }
+    val verified = (claims["email_verified"] as? Boolean) == true || isCurrentUserEmailVerified(fbUser)
+    val hasClaim = hasAdminCustomClaim(claims)
+    val primaryEmail = isBootstrappedAdminEmail(email)
+
+    var hasUserDocAdmin = false
+    var userDocRole = "NONE"
+    var networkErr: String? = null
+    try {
+      val userSnap = db.collection("users").document(fbUser.uid).get(Source.SERVER).await()
+      if (userSnap.exists()) {
+        userDocRole = userSnap.getString("role") ?: "MISSING_ROLE"
+        hasUserDocAdmin = isAdminRole(userDocRole)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      val fsCode = findFirestoreException(e)?.code
+      if (fsCode == FirebaseFirestoreException.Code.UNAVAILABLE || fsCode == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED) {
+        networkErr = e.message ?: fsCode.name
+      }
+    }
+
+    val invited = if (!primaryEmail && !hasClaim && !hasUserDocAdmin && email.isNotBlank()) {
+      isEmailInvitedAdmin(email)
+    } else {
+      false
+    }
+
+    AdminEligibilityResult(
+      isAuthenticated = true,
+      uid = fbUser.uid,
+      email = email,
+      isEmailVerified = verified,
+      hasAdminClaim = hasClaim,
+      isPrimaryAdminEmail = primaryEmail,
+      hasAdminUserDoc = hasUserDocAdmin,
+      isInvitedAdmin = invited,
+      userDocRole = userDocRole,
+      networkError = networkErr
+    )
   }
 
   private suspend fun <T> executeAdminWrite(
@@ -197,10 +308,28 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     path: String,
     block: suspend () -> T
   ): Result<T> = withContext(Dispatchers.IO) {
+    if (auth.currentUser == null) {
+      return@withContext Result.failure(
+        CloudWriteException(
+          CloudErrorCategory.AUTHENTICATION_FAILURE,
+          "Authentication required: Firebase Google sign-in session is missing or expired. Sign out and sign in with your Google Admin account."
+        )
+      )
+    }
     try {
       Result.success(block())
     } catch (e: CancellationException) {
       throw e
+    } catch (e: CloudWriteException) {
+      Result.failure(e)
+    } catch (e: IllegalArgumentException) {
+      Result.failure(
+        CloudWriteException(
+          CloudErrorCategory.INVALID_DOCUMENT_DATA,
+          "Invalid document data for '$path': ${e.message ?: "Validation failed."}",
+          e
+        )
+      )
     } catch (e: Exception) {
       val firestoreEx = findFirestoreException(e)
       val isAuthOrPermError = firestoreEx != null && (
@@ -209,13 +338,23 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       )
       if (isAuthOrPermError && auth.currentUser != null) {
         Log.w("FirestoreRepo", "Retrying ${operationType.value} on $path after refreshing Firebase Auth token & admin profile (initial=${firestoreEx?.code})")
-        refreshAdminAuthAndProfile()
+        val eligibility = refreshAdminAuthAndProfile()
         try {
           return@withContext Result.success(block())
         } catch (retryEx: CancellationException) {
           throw retryEx
+        } catch (retryEx: CloudWriteException) {
+          return@withContext Result.failure(retryEx)
+        } catch (retryEx: IllegalArgumentException) {
+          return@withContext Result.failure(
+            CloudWriteException(
+              CloudErrorCategory.INVALID_DOCUMENT_DATA,
+              "Invalid document data for '$path': ${retryEx.message ?: "Validation failed."}",
+              retryEx
+            )
+          )
         } catch (retryEx: Exception) {
-          return@withContext Result.failure(formatCloudError(retryEx, operationType, path))
+          return@withContext Result.failure(formatCloudError(retryEx, operationType, path, eligibility))
         }
       }
       Result.failure(formatCloudError(e, operationType, path))
@@ -242,40 +381,86 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   private fun formatCloudError(
     e: Exception,
     operationType: OperationType,
-    path: String
+    path: String,
+    eligibility: AdminEligibilityResult? = null
   ): Exception {
+    if (e is CloudWriteException) return e
+    if (e is IllegalArgumentException) {
+      return CloudWriteException(
+        CloudErrorCategory.INVALID_DOCUMENT_DATA,
+        "Invalid document data on '$path': ${e.message ?: "Document failed validation."}",
+        e
+      )
+    }
     handleFirestoreError(e, operationType, path)
     val firestoreEx = findFirestoreException(e)
     val fbUser = auth.currentUser
-    val email = fbUser?.email ?: "not signed in"
-    val uid = fbUser?.uid ?: "none"
-    val verified = fbUser?.isEmailVerified == true
+    val email = eligibility?.email?.takeIf { it.isNotBlank() } ?: fbUser?.email ?: "not signed in"
+    val uid = eligibility?.uid ?: fbUser?.uid ?: "none"
+    val verified = eligibility?.isEmailVerified ?: (fbUser?.isEmailVerified == true)
+
+    if (e is java.io.IOException || e.cause is java.io.IOException) {
+      return CloudWriteException(
+        CloudErrorCategory.NETWORK_CONNECTIVITY,
+        "Network connectivity error on ${operationType.value} '$path': Unable to reach Firebase servers. Check your internet connection and retry.",
+        e
+      )
+    }
 
     if (firestoreEx != null) {
       val codeName = firestoreEx.code.name
       val serverDetail = firestoreEx.message?.take(360) ?: "no server detail"
-      val reason = when (firestoreEx.code) {
-        FirebaseFirestoreException.Code.PERMISSION_DENIED -> when {
-          fbUser == null -> "Firebase session is missing. Sign out and sign in with your Google Admin account."
-          else -> "Firestore [$codeName] on ${operationType.value} '$path' for $email (uid=$uid, verified=$verified, db=$configuredDatabaseId): $serverDetail"
+      return when (firestoreEx.code) {
+        FirebaseFirestoreException.Code.UNAUTHENTICATED -> CloudWriteException(
+          CloudErrorCategory.AUTHENTICATION_FAILURE,
+          "Authentication failure [$codeName] on '$path' for $email (db=$configuredDatabaseId): $serverDetail. Sign out and sign in again with Google.",
+          e
+        )
+        FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
+          when {
+            fbUser == null -> CloudWriteException(
+              CloudErrorCategory.AUTHENTICATION_FAILURE,
+              "Authentication failure: Firebase Google session is missing. Sign out and sign in with your Google Admin account.",
+              e
+            )
+            eligibility != null && !eligibility.isAuthorizedAdmin -> CloudWriteException(
+              CloudErrorCategory.MISSING_ADMIN_PERMISSIONS,
+              "Missing administrator permissions: Account '$email' (uid=$uid, role=${eligibility.userDocRole}, verified=$verified, claim=${eligibility.hasAdminClaim}, invited=${eligibility.isInvitedAdmin}) is not authorized for ${operationType.value} on '$path'.",
+              e
+            )
+            else -> CloudWriteException(
+              CloudErrorCategory.SECURITY_RULE_REJECTION,
+              "Firestore security rule rejected ${operationType.value} on '$path' [$codeName] for $email (uid=$uid, verified=$verified, db=$configuredDatabaseId): $serverDetail",
+              e
+            )
+          }
         }
-        FirebaseFirestoreException.Code.UNAUTHENTICATED ->
-          "Auth token rejected [$codeName] on '$path' for $email (db=$configuredDatabaseId): $serverDetail. Sign out and sign in again."
-        FirebaseFirestoreException.Code.UNAVAILABLE ->
-          "Cloud Firestore temporarily unreachable [$codeName] on '$path' (db=$configuredDatabaseId). Check internet connection and retry."
-        FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ->
-          "Firestore quota or write limit exceeded [$codeName] on '$path' (db=$configuredDatabaseId): $serverDetail"
-        else ->
-          "Firestore error [$codeName] on ${operationType.value} '$path' (email=$email, db=$configuredDatabaseId): $serverDetail"
+        FirebaseFirestoreException.Code.UNAVAILABLE,
+        FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> CloudWriteException(
+          CloudErrorCategory.NETWORK_CONNECTIVITY,
+          "Network connectivity error [$codeName] on '$path' (db=$configuredDatabaseId): Cloud Firestore is temporarily unreachable. Check internet connection and retry.",
+          e
+        )
+        FirebaseFirestoreException.Code.INVALID_ARGUMENT,
+        FirebaseFirestoreException.Code.FAILED_PRECONDITION -> CloudWriteException(
+          CloudErrorCategory.INVALID_DOCUMENT_DATA,
+          "Invalid document data [$codeName] on ${operationType.value} '$path': $serverDetail",
+          e
+        )
+        FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED -> CloudWriteException(
+          CloudErrorCategory.UNKNOWN,
+          "Firestore quota or write limit exceeded [$codeName] on '$path' (db=$configuredDatabaseId): $serverDetail",
+          e
+        )
+        else -> CloudWriteException(
+          CloudErrorCategory.UNKNOWN,
+          "Firestore error [$codeName] on ${operationType.value} '$path' (email=$email, db=$configuredDatabaseId): $serverDetail",
+          e
+        )
       }
-      val prefix = if (firestoreEx.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-        "Missing or insufficient permissions: "
-      } else {
-        "Cloud write failed: "
-      }
-      return IllegalStateException("$prefix$reason", e)
     }
-    return IllegalStateException(
+    return CloudWriteException(
+      CloudErrorCategory.UNKNOWN,
       "Cloud ${operationType.value} failed on '$path' (email=$email, db=$configuredDatabaseId): ${e.message ?: e::class.java.simpleName}",
       e
     )
@@ -324,23 +509,45 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         ) {
           throw e
         }
-        Log.w("FirestoreRepo", "Pre-write server timestamp lookup fell back for ${docRef.path}: ${e.message}")
-        try {
-          docRef.get(Source.DEFAULT).await()
+        Log.w("FirestoreRepo", "Pre-write server timestamp lookup failed for ${docRef.path} (${e.code}): ${e.message}")
+        val cached = try {
+          docRef.get(Source.CACHE).await()
         } catch (_: Exception) {
           null
         }
+        val cachedCreatedAt = if (cached != null && cached.exists() && cached.get("createdAt") is Timestamp) {
+          cached.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } else {
+          null
+        }
+        if (cachedCreatedAt == null) {
+          // Do not risk overwriting an existing document's immutable createdAt with a new serverTimestamp
+          throw CloudWriteException(
+            CloudErrorCategory.NETWORK_CONNECTIVITY,
+            "Network connectivity error: Unable to verify existing record '${docRef.path}' on Firestore server before updating. Check internet connection and retry.",
+            e
+          )
+        }
+        cached
       } catch (e: Exception) {
-        Log.w("FirestoreRepo", "Pre-write timestamp lookup skipped for ${docRef.path}: ${e.message}")
-        try {
-          docRef.get(Source.DEFAULT).await()
+        Log.w("FirestoreRepo", "Pre-write timestamp lookup fell back for ${docRef.path}: ${e.message}")
+        val cached = try {
+          docRef.get(Source.CACHE).await()
         } catch (_: Exception) {
           null
         }
+        if (cached == null || !cached.exists() || cached.get("createdAt") !is Timestamp) {
+          throw CloudWriteException(
+            CloudErrorCategory.NETWORK_CONNECTIVITY,
+            "Network connectivity error: Unable to reach Firestore server for '${docRef.path}'. Check internet connection and retry.",
+            e
+          )
+        }
+        cached
       }
     }
-    val existingCreatedAt = if (snapshot != null && snapshot.exists()) {
-      snapshot.get("createdAt") as? Timestamp
+    val existingCreatedAt = if (snapshot != null && snapshot.exists() && snapshot.get("createdAt") is Timestamp) {
+      snapshot.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
     } else {
       null
     }
@@ -434,7 +641,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     }
   }
 
-  suspend fun diagnoseAdminAccess(): CloudAdminDiagnostic = withContext(Dispatchers.IO) {
+  suspend fun diagnoseAdminAccess(forceRefreshToken: Boolean = true): CloudAdminDiagnostic = withContext(Dispatchers.IO) {
     val fbUser = auth.currentUser
     if (fbUser == null) {
       return@withContext CloudAdminDiagnostic(
@@ -444,9 +651,15 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     }
     val uid = fbUser.uid
     val tokenClaims = try {
-      fbUser.getIdToken(false).await().claims
+      fbUser.getIdToken(forceRefreshToken).await().claims
+    } catch (e: CancellationException) {
+      throw e
     } catch (_: Exception) {
-      emptyMap<String, Any>()
+      try {
+        fbUser.getIdToken(false).await().claims
+      } catch (_: Exception) {
+        emptyMap<String, Any>()
+      }
     }
     val tokenEmail = (tokenClaims["email"] as? String)?.trim().orEmpty()
     val email = tokenEmail.ifBlank { fbUser.email?.trim() ?: "" }
@@ -573,15 +786,22 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     email: String,
     name: String,
     role: String = "STUDENT",
-    department: String = "General Freshman Studies"
+    department: String = "General Freshman Studies",
+    forceRefreshToken: Boolean = false
   ): Result<FirestoreUserProfile> = withContext(Dispatchers.IO) {
     val currentFbUser = auth.currentUser
     val uid = normalizeDocId(currentFbUser?.uid ?: userId, "user")
     val docRef = db.collection("users").document(uid)
     val tokenClaims = try {
-      currentFbUser?.getIdToken(false)?.await()?.claims ?: emptyMap()
+      currentFbUser?.getIdToken(forceRefreshToken)?.await()?.claims ?: emptyMap()
+    } catch (e: CancellationException) {
+      throw e
     } catch (_: Exception) {
-      emptyMap()
+      try {
+        currentFbUser?.getIdToken(false)?.await()?.claims ?: emptyMap()
+      } catch (_: Exception) {
+        emptyMap()
+      }
     }
     val tokenEmail = (tokenClaims["email"] as? String)?.trim()?.takeIf { it.isNotBlank() }
     val cleanEmail = (tokenEmail ?: currentFbUser?.email ?: email).trim().ifBlank { "student@ttsacademy.edu" }.take(150)
@@ -609,6 +829,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         val existingProfile = snapshot.toFirestoreUserProfile()
         val existingCreatedAt = snapshot.get("createdAt") as? Timestamp
         val hasLegacyUnknownFields = snapshot.data?.keys?.any { it !in ALLOWED_USER_PROFILE_KEYS } == true
+        val existingRawRole = snapshot.getString("role")
         val existingIsAdmin = isAdminRole(existingProfile.role)
         val effectiveRole = when {
           existingProfile.role.trim().equals("SUPER_ADMIN", ignoreCase = true) -> "SUPER_ADMIN"
@@ -621,13 +842,14 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
           snapshot.getString("userId").isNullOrBlank() ||
           snapshot.getString("email").isNullOrBlank() ||
           snapshot.getString("name").isNullOrBlank() ||
-          snapshot.getString("role").isNullOrBlank() ||
+          existingRawRole.isNullOrBlank() ||
           snapshot.getBoolean("isPremium") == null ||
           existingCreatedAt == null
 
+        val needsRoleNormalization = existingRawRole != effectiveRole
         val needsRolePromotion = effectiveIsAdmin && (!existingIsAdmin || !existingProfile.isPremium)
 
-        if (needsRolePromotion || missingRequiredFields || hasLegacyUnknownFields) {
+        if (needsRolePromotion || needsRoleNormalization || missingRequiredFields || hasLegacyUnknownFields) {
           val cleanPayload = buildCleanUserPayload(
             snapshot = snapshot,
             uid = uid,
@@ -905,16 +1127,38 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun saveAnnouncement(announcement: AnnouncementEntity, isNewDocument: Boolean = false): Result<Unit> {
+    val cleanTitle = announcement.title.trim()
+    val cleanBody = announcement.message.trim()
+    if (cleanTitle.isBlank()) {
+      return Result.failure(
+        CloudWriteException(
+          CloudErrorCategory.INVALID_DOCUMENT_DATA,
+          "Invalid document data: Announcement title cannot be blank."
+        )
+      )
+    }
+    if (cleanBody.isBlank()) {
+      return Result.failure(
+        CloudWriteException(
+          CloudErrorCategory.INVALID_DOCUMENT_DATA,
+          "Invalid document data: Announcement message cannot be blank."
+        )
+      )
+    }
     val docId = normalizeDocId(announcement.id, "ann")
     val docRef = db.collection("announcements").document(docId)
     return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
-      val safeBody = announcement.message.trim().ifBlank { announcement.title.trim() }.ifBlank { "Notice" }.take(5000)
+      val safeBody = cleanBody.take(5000)
+      val authorLabel = auth.currentUser?.displayName?.trim()?.takeIf { it.isNotBlank() }
+        ?: auth.currentUser?.email?.trim()?.takeIf { it.isNotBlank() }
+        ?: "TTS Directorate"
       val payload = hashMapOf<String, Any>(
         "id" to docId,
-        "title" to announcement.title.trim().ifBlank { "Announcement" }.take(200),
+        "title" to cleanTitle.take(200),
         "content" to safeBody,
         "message" to safeBody,
         "category" to announcement.category.trim().ifBlank { "GENERAL" }.take(50),
+        "author" to authorLabel.take(100),
         "isUrgent" to announcement.isUrgent,
         "isPublished" to announcement.isPublished
       )
@@ -925,7 +1169,16 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteAnnouncement(id: String): Result<Unit> {
-    val docRef = db.collection("announcements").document(id.trim())
+    val cleanId = id.trim()
+    if (cleanId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(
+          CloudErrorCategory.INVALID_DOCUMENT_DATA,
+          "Invalid document data: Announcement ID cannot be blank."
+        )
+      )
+    }
+    val docRef = db.collection("announcements").document(cleanId)
     return executeAdminWrite(OperationType.DELETE, docRef.path) {
       docRef.delete().await()
       Unit
@@ -951,13 +1204,31 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun saveCourse(course: CourseEntity, isNewDocument: Boolean = false): Result<Unit> {
+    val cleanCode = course.code.trim()
+    val cleanTitle = course.title.trim()
+    if (cleanCode.isBlank()) {
+      return Result.failure(
+        CloudWriteException(
+          CloudErrorCategory.INVALID_DOCUMENT_DATA,
+          "Invalid document data: Course code cannot be blank."
+        )
+      )
+    }
+    if (cleanTitle.isBlank()) {
+      return Result.failure(
+        CloudWriteException(
+          CloudErrorCategory.INVALID_DOCUMENT_DATA,
+          "Invalid document data: Course title cannot be blank."
+        )
+      )
+    }
     val docId = normalizeDocId(course.id, "C")
     val docRef = db.collection("courses").document(docId)
     return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val payload = hashMapOf<String, Any>(
         "id" to docId,
-        "code" to course.code.trim().ifBlank { "COURSE" }.take(50),
-        "title" to course.title.trim().ifBlank { "Untitled Course" }.take(200),
+        "code" to cleanCode.take(50),
+        "title" to cleanTitle.take(200),
         "description" to course.description.trim().take(2000),
         "category" to course.category.trim().ifBlank { "STEM" }.take(100),
         "iconName" to course.iconName.trim().ifBlank { "school" }.take(60),
@@ -991,7 +1262,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteCourse(id: String): Result<Unit> {
-    val docRef = db.collection("courses").document(id.trim())
+    val cleanId = id.trim()
+    if (cleanId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Course ID cannot be blank.")
+      )
+    }
+    val docRef = db.collection("courses").document(cleanId)
     return executeAdminWrite(OperationType.DELETE, docRef.path) {
       docRef.delete().await()
       Unit
@@ -1033,13 +1310,25 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun saveTopic(topic: TopicEntity, isNewDocument: Boolean = false): Result<Unit> {
+    val cleanCourseId = topic.courseId.trim()
+    val cleanTitle = topic.title.trim()
+    if (cleanCourseId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Section courseId cannot be blank.")
+      )
+    }
+    if (cleanTitle.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Section title cannot be blank.")
+      )
+    }
     val docId = normalizeDocId(topic.id, "T")
     val docRef = db.collection("topics").document(docId)
     return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val payload = hashMapOf<String, Any>(
         "id" to docId,
-        "courseId" to normalizeDocId(topic.courseId, "C"),
-        "title" to topic.title.trim().ifBlank { "General Section" }.take(200),
+        "courseId" to normalizeDocId(cleanCourseId, "C"),
+        "title" to cleanTitle.take(200),
         "description" to topic.description.trim().take(2000),
         "orderIndex" to topic.orderIndex.toLong().coerceIn(0L, 10_000L)
       )
@@ -1050,7 +1339,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteTopic(id: String): Result<Unit> {
-    val docRef = db.collection("topics").document(id.trim())
+    val cleanId = id.trim()
+    if (cleanId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Section ID cannot be blank.")
+      )
+    }
+    val docRef = db.collection("topics").document(cleanId)
     return executeAdminWrite(OperationType.DELETE, docRef.path) {
       docRef.delete().await()
       Unit
@@ -1076,17 +1371,36 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun saveQuestion(q: QuestionEntity, isNewDocument: Boolean = false): Result<Unit> {
+    val cleanCourseId = q.courseId.trim()
+    val cleanQuestionText = q.questionText.trim()
+    val cleanOptA = q.optionA.trim()
+    val cleanOptB = q.optionB.trim()
+    if (cleanCourseId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Question courseId cannot be blank.")
+      )
+    }
+    if (cleanQuestionText.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Question statement cannot be blank.")
+      )
+    }
+    if (cleanOptA.isBlank() || cleanOptB.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Question options A and B are required.")
+      )
+    }
     val docId = normalizeDocId(q.id, "Q")
     val docRef = db.collection("questions").document(docId)
     return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val normalizedAnswer = q.correctAnswer.trim().uppercase().takeIf { it in listOf("A", "B", "C", "D") } ?: "A"
       val payload = hashMapOf<String, Any>(
         "id" to docId,
-        "courseId" to normalizeDocId(q.courseId, "C"),
+        "courseId" to normalizeDocId(cleanCourseId, "C"),
         "topicId" to normalizeDocId(q.topicId.ifBlank { "T_GEN" }, "T"),
-        "questionText" to q.questionText.trim().ifBlank { "Question" }.take(5000),
-        "optionA" to q.optionA.trim().ifBlank { "Option A" }.take(1000),
-        "optionB" to q.optionB.trim().ifBlank { "Option B" }.take(1000),
+        "questionText" to cleanQuestionText.take(5000),
+        "optionA" to cleanOptA.take(1000),
+        "optionB" to cleanOptB.take(1000),
         "optionC" to q.optionC.trim().take(1000),
         "optionD" to q.optionD.trim().take(1000),
         "correctAnswer" to normalizedAnswer,
@@ -1109,7 +1423,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteQuestion(id: String): Result<Unit> {
-    val docRef = db.collection("questions").document(id.trim())
+    val cleanId = id.trim()
+    if (cleanId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Question ID cannot be blank.")
+      )
+    }
+    val docRef = db.collection("questions").document(cleanId)
     return executeAdminWrite(OperationType.DELETE, docRef.path) {
       docRef.delete().await()
       Unit
@@ -1135,15 +1455,27 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun saveNote(note: NoteEntity, isNewDocument: Boolean = false): Result<Unit> {
+    val cleanCourseId = note.courseId.trim()
+    val cleanTitle = note.title.trim()
+    if (cleanCourseId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Note courseId cannot be blank.")
+      )
+    }
+    if (cleanTitle.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Note title cannot be blank.")
+      )
+    }
     val docId = normalizeDocId(note.id, "NOTE")
     val docRef = db.collection("notes").document(docId)
     return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val safeMarkdown = note.contentMarkdown.trim().take(100_000)
       val payload = hashMapOf<String, Any>(
         "id" to docId,
-        "courseId" to normalizeDocId(note.courseId, "C"),
+        "courseId" to normalizeDocId(cleanCourseId, "C"),
         "topicId" to normalizeDocId(note.topicId.ifBlank { "T_GEN" }, "T"),
-        "title" to note.title.trim().ifBlank { "Revision Note" }.take(200),
+        "title" to cleanTitle.take(200),
         "chapterNumber" to note.chapterNumber.coerceIn(1, 500).toLong(),
         "summary" to note.summary.trim().take(5000),
         "keyFormulas" to note.keyFormulas.trim().take(10_000),
@@ -1158,7 +1490,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteNote(id: String): Result<Unit> {
-    val docRef = db.collection("notes").document(id.trim())
+    val cleanId = id.trim()
+    if (cleanId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Note ID cannot be blank.")
+      )
+    }
+    val docRef = db.collection("notes").document(cleanId)
     return executeAdminWrite(OperationType.DELETE, docRef.path) {
       docRef.delete().await()
       Unit
@@ -1184,17 +1522,29 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun savePastExam(exam: PastExamEntity, isNewDocument: Boolean = false): Result<Unit> {
+    val cleanCourseId = exam.courseId.trim()
+    val cleanTitle = exam.title.trim()
+    if (cleanCourseId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Past exam courseId cannot be blank.")
+      )
+    }
+    if (cleanTitle.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Past exam title cannot be blank.")
+      )
+    }
     val docId = normalizeDocId(exam.id, "EXAM")
     val docRef = db.collection("past_exams").document(docId)
     return executeAdminWrite(if (isNewDocument) OperationType.CREATE else OperationType.WRITE, docRef.path) {
       val payload = hashMapOf<String, Any>(
         "id" to docId,
-        "courseId" to normalizeDocId(exam.courseId, "C"),
+        "courseId" to normalizeDocId(cleanCourseId, "C"),
         "university" to exam.university.trim().ifBlank { "Addis Ababa University (AAU)" }.take(150),
         "academicYear" to exam.academicYear.trim().ifBlank { "2024" }.take(50),
         "semester" to exam.semester.trim().take(50),
         "examType" to exam.examType.trim().ifBlank { "FINAL" }.take(50),
-        "title" to exam.title.trim().ifBlank { "Past Examination" }.take(200),
+        "title" to cleanTitle.take(200),
         "instructions" to exam.instructions.trim().take(5000),
         "totalQuestions" to exam.totalQuestions.toLong().coerceIn(0L, 1000L),
         "durationMinutes" to exam.durationMinutes.toLong().coerceIn(1L, 600L),
@@ -1210,7 +1560,13 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deletePastExam(id: String): Result<Unit> {
-    val docRef = db.collection("past_exams").document(id.trim())
+    val cleanId = id.trim()
+    if (cleanId.isBlank()) {
+      return Result.failure(
+        CloudWriteException(CloudErrorCategory.INVALID_DOCUMENT_DATA, "Invalid document data: Past exam ID cannot be blank.")
+      )
+    }
+    val docRef = db.collection("past_exams").document(cleanId)
     return executeAdminWrite(OperationType.DELETE, docRef.path) {
       docRef.delete().await()
       Unit

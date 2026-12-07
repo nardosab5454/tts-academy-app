@@ -120,6 +120,7 @@ fun AdminPortalScreen(
   onSaveTopic: (TopicEntity, (Boolean, String?) -> Unit) -> Unit = { _, cb -> cb(true, null) },
   onDeleteTopic: (String) -> Unit = {},
   onPublishAnnouncement: (String, String, String, Boolean, (Boolean, String?) -> Unit) -> Unit,
+  onUpdateAnnouncement: (AnnouncementEntity, (Boolean, String?) -> Unit) -> Unit = { _, cb -> cb(true, null) },
   onResetSeedData: () -> Unit,
   onUpdateUserRole: (String, String) -> Unit,
   onCreateAdmin: (String, String, String, String, (Boolean, String?) -> Unit) -> Unit,
@@ -156,9 +157,10 @@ fun AdminPortalScreen(
     "Access Codes"
   )
 
-  // Dialog states for creation
+  // Dialog states for creation & editing
   var showNewCourseDialog by remember { mutableStateOf(false) }
   var showNewAnnouncementDialog by remember { mutableStateOf(false) }
+  var announcementToEdit by remember { mutableStateOf<AnnouncementEntity?>(null) }
   var showNewAdminDialog by remember { mutableStateOf(false) }
   var newlyAddedCourse by remember { mutableStateOf<CourseEntity?>(null) }
 
@@ -398,7 +400,12 @@ fun AdminPortalScreen(
           selectedTab = 3
         }
       )
-      6 -> AdminAnnouncementsTab(announcements, { showNewAnnouncementDialog = true }, onDeleteAnnouncement)
+      6 -> AdminAnnouncementsTab(
+        announcements = announcements,
+        onNewClick = { showNewAnnouncementDialog = true },
+        onEdit = { announcementToEdit = it },
+        onDelete = onDeleteAnnouncement
+      )
       7 -> AdminStudentsTab(allUsers, { showNewAdminDialog = true }, onUpdateUserRole, onPromoteEmail)
       8 -> AdminAccessCodesTab(accessCodes, onGenerateCode, onDeleteCode)
     }
@@ -565,9 +572,11 @@ fun AdminPortalScreen(
   if (showNewAnnouncementDialog) {
     var title by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("EXAM") }
     var isUrgent by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
     var isSaving by remember { mutableStateOf(false) }
+    val announcementCategories = listOf("EXAM", "ACADEMIC", "GENERAL", "SYSTEM")
 
     AlertDialog(
       onDismissRequest = { if (!isSaving) showNewAnnouncementDialog = false },
@@ -577,11 +586,38 @@ fun AdminPortalScreen(
           modifier = Modifier.verticalScroll(rememberScrollState()),
           verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          OutlinedTextField(value = title, onValueChange = { title = it; validationError = null }, label = { Text("Title") }, singleLine = true, enabled = !isSaving)
-          OutlinedTextField(value = message, onValueChange = { message = it; validationError = null }, label = { Text("Message Body") }, maxLines = 4, enabled = !isSaving)
+          OutlinedTextField(
+            value = title,
+            onValueChange = { title = it; validationError = null },
+            label = { Text("Title") },
+            singleLine = true,
+            enabled = !isSaving,
+            modifier = Modifier.fillMaxWidth().testTag("admin_announcement_title_input")
+          )
+          OutlinedTextField(
+            value = message,
+            onValueChange = { message = it; validationError = null },
+            label = { Text("Message Body") },
+            maxLines = 4,
+            enabled = !isSaving,
+            modifier = Modifier.fillMaxWidth().testTag("admin_announcement_message_input")
+          )
+          Text("Category", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(announcementCategories) { cat ->
+              FilterChip(
+                selected = category == cat,
+                onClick = { if (!isSaving) category = cat },
+                label = { Text(cat) }
+              )
+            }
+          }
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.clickable(enabled = !isSaving) { isUrgent = !isUrgent }
+            modifier = Modifier
+              .clickable(enabled = !isSaving) { isUrgent = !isUrgent }
+              .padding(vertical = 4.dp)
+              .testTag("admin_announcement_urgent_toggle")
           ) {
             Text("Mark as Urgent / Alert Notice: ${if (isUrgent) "YES" else "NO"}", fontWeight = FontWeight.Bold)
           }
@@ -589,7 +625,7 @@ fun AdminPortalScreen(
             Surface(
               color = MaterialTheme.colorScheme.errorContainer,
               shape = RoundedCornerShape(8.dp),
-              modifier = Modifier.fillMaxWidth()
+              modifier = Modifier.fillMaxWidth().testTag("admin_announcement_error_box")
             ) {
               Text(
                 text = validationError!!,
@@ -604,13 +640,14 @@ fun AdminPortalScreen(
       confirmButton = {
         Button(
           enabled = !isSaving,
+          modifier = Modifier.testTag("admin_announcement_publish_button"),
           onClick = {
             if (title.isBlank() || message.isBlank()) {
               validationError = "Please enter both a title and a message body."
             } else {
               validationError = null
               isSaving = true
-              onPublishAnnouncement(title, message, "EXAM", isUrgent) { success, errMsg ->
+              onPublishAnnouncement(title.trim(), message.trim(), category, isUrgent) { success, errMsg ->
                 isSaving = false
                 if (success) {
                   showNewAnnouncementDialog = false
@@ -626,6 +663,114 @@ fun AdminPortalScreen(
       },
       dismissButton = {
         TextButton(enabled = !isSaving, onClick = { showNewAnnouncementDialog = false }) {
+          Text("Cancel")
+        }
+      }
+    )
+  }
+
+  // Edit Announcement Dialog
+  if (announcementToEdit != null) {
+    val target = announcementToEdit!!
+    var title by remember(target.id) { mutableStateOf(target.title) }
+    var message by remember(target.id) { mutableStateOf(target.message) }
+    var category by remember(target.id) { mutableStateOf(target.category.ifBlank { "GENERAL" }) }
+    var isUrgent by remember(target.id) { mutableStateOf(target.isUrgent) }
+    var validationError by remember(target.id) { mutableStateOf<String?>(null) }
+    var isSaving by remember(target.id) { mutableStateOf(false) }
+    val announcementCategories = listOf("EXAM", "ACADEMIC", "GENERAL", "SYSTEM")
+
+    AlertDialog(
+      onDismissRequest = { if (!isSaving) announcementToEdit = null },
+      title = { Text("Edit Announcement") },
+      text = {
+        Column(
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          OutlinedTextField(
+            value = title,
+            onValueChange = { title = it; validationError = null },
+            label = { Text("Title") },
+            singleLine = true,
+            enabled = !isSaving,
+            modifier = Modifier.fillMaxWidth().testTag("admin_edit_announcement_title_input")
+          )
+          OutlinedTextField(
+            value = message,
+            onValueChange = { message = it; validationError = null },
+            label = { Text("Message Body") },
+            maxLines = 5,
+            enabled = !isSaving,
+            modifier = Modifier.fillMaxWidth().testTag("admin_edit_announcement_message_input")
+          )
+          Text("Category", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(announcementCategories) { cat ->
+              FilterChip(
+                selected = category == cat,
+                onClick = { if (!isSaving) category = cat },
+                label = { Text(cat) }
+              )
+            }
+          }
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+              .clickable(enabled = !isSaving) { isUrgent = !isUrgent }
+              .padding(vertical = 4.dp)
+              .testTag("admin_edit_announcement_urgent_toggle")
+          ) {
+            Text("Mark as Urgent / Alert Notice: ${if (isUrgent) "YES" else "NO"}", fontWeight = FontWeight.Bold)
+          }
+          if (!validationError.isNullOrBlank()) {
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(8.dp),
+              modifier = Modifier.fillMaxWidth().testTag("admin_edit_announcement_error_box")
+            ) {
+              Text(
+                text = validationError!!,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(10.dp)
+              )
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          enabled = !isSaving,
+          modifier = Modifier.testTag("admin_edit_announcement_save_button"),
+          onClick = {
+            if (title.isBlank() || message.isBlank()) {
+              validationError = "Please enter both a title and a message body."
+            } else {
+              validationError = null
+              isSaving = true
+              val updated = target.copy(
+                title = title.trim(),
+                message = message.trim(),
+                category = category,
+                isUrgent = isUrgent
+              )
+              onUpdateAnnouncement(updated) { success, errMsg ->
+                isSaving = false
+                if (success) {
+                  announcementToEdit = null
+                } else {
+                  validationError = errMsg ?: "Failed to update announcement."
+                }
+              }
+            }
+          }
+        ) {
+          Text(if (isSaving) "Saving..." else "Save Changes")
+        }
+      },
+      dismissButton = {
+        TextButton(enabled = !isSaving, onClick = { announcementToEdit = null }) {
           Text("Cancel")
         }
       }
@@ -1789,6 +1934,7 @@ private fun AdminAddNoteTab(
 private fun AdminAnnouncementsTab(
   announcements: List<AnnouncementEntity>,
   onNewClick: () -> Unit,
+  onEdit: (AnnouncementEntity) -> Unit = {},
   onDelete: (String) -> Unit = {}
 ) {
   LazyColumn(
@@ -1803,7 +1949,10 @@ private fun AdminAnnouncementsTab(
         verticalAlignment = Alignment.CenterVertically
       ) {
         Text("Announcements (${announcements.size})", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
-        Button(onClick = onNewClick) {
+        Button(
+          onClick = onNewClick,
+          modifier = Modifier.testTag("admin_broadcast_announcement_button")
+        ) {
           Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(modifier = Modifier.width(4.dp))
           Text("Broadcast")
@@ -1811,7 +1960,7 @@ private fun AdminAnnouncementsTab(
       }
     }
 
-    items(announcements) { ann ->
+    items(announcements, key = { it.id }) { ann ->
       Card(
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1824,17 +1973,64 @@ private fun AdminAnnouncementsTab(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween
         ) {
-          Column(modifier = Modifier.weight(1f)) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(6.dp)
+              ) {
+                Text(
+                  text = ann.category.ifBlank { "GENERAL" },
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+              }
+              if (ann.isUrgent) {
+                Surface(
+                  color = MaterialTheme.colorScheme.errorContainer,
+                  shape = RoundedCornerShape(6.dp)
+                ) {
+                  Text(
+                    text = "URGENT",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                  )
+                }
+              }
+            }
             Text(text = ann.title, fontWeight = FontWeight.Bold)
-            Spacer(modifier = Modifier.height(4.dp))
             Text(text = ann.message, style = MaterialTheme.typography.bodySmall)
           }
-          IconButton(onClick = { onDelete(ann.id) }) {
-            Icon(
-              imageVector = Icons.Default.Delete,
-              contentDescription = "Delete Notice",
-              tint = MaterialTheme.colorScheme.error
-            )
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+              onClick = { onEdit(ann) },
+              modifier = Modifier
+                .size(48.dp)
+                .testTag("admin_edit_announcement_button_${ann.id}")
+            ) {
+              Icon(
+                imageVector = Icons.Default.Edit,
+                contentDescription = "Edit Announcement",
+                tint = MaterialTheme.colorScheme.primary
+              )
+            }
+            IconButton(
+              onClick = { onDelete(ann.id) },
+              modifier = Modifier
+                .size(48.dp)
+                .testTag("admin_delete_announcement_button_${ann.id}")
+            ) {
+              Icon(
+                imageVector = Icons.Default.Delete,
+                contentDescription = "Delete Notice",
+                tint = MaterialTheme.colorScheme.error
+              )
+            }
           }
         }
       }

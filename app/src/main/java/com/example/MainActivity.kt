@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.foundation.layout.Column
+import com.example.data.firestore.FirestoreRepository
 import com.example.data.local.model.CourseEntity
 import com.example.ui.components.AdminClaimGuard
 import com.example.ui.components.AdminClaimGuardMode
@@ -113,9 +114,16 @@ fun AppContent(
   val isAuthenticating by viewModel.isAuthenticating.collectAsStateWithLifecycle()
   val adminClaimState = rememberAdminClaimState()
 
+  val cloudAdminDiagnostic by viewModel.cloudAdminDiagnostic.collectAsStateWithLifecycle()
+  val isVerifiedPrimaryAdmin = firebaseUser?.let { fb ->
+    fb.isEmailVerified && FirestoreRepository.isPrimaryAdminEmail(fb.email)
+  } == true
+
   val allowAdminScreenshots = firebaseUser != null && (
     currentUser?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN") ||
-      adminClaimState.hasAdminClaim
+      adminClaimState.hasAdminClaim ||
+      cloudAdminDiagnostic?.hasWriteReadyAuth == true ||
+      isVerifiedPrimaryAdmin
   )
 
   LaunchedEffect(allowAdminScreenshots) {
@@ -195,8 +203,14 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
   val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
 
-  // Access verified through server account status
-  val isAdminUser = currentUser?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN")
+  // Access verified through server account status, custom claims, cloud diagnostic, or verified primary admin email
+  val fbCurrentUser = FirebaseAuth.getInstance().currentUser
+  val isVerifiedPrimaryAdmin = fbCurrentUser?.let { fb ->
+    fb.isEmailVerified && FirestoreRepository.isPrimaryAdminEmail(fb.email)
+  } == true
+  val isAdminUser = currentUser?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN") ||
+    cloudAdminDiagnostic?.hasWriteReadyAuth == true ||
+    isVerifiedPrimaryAdmin
   val isUnlocked = isAdminUser || currentUser?.isPremium == true
   var showUnlockDialog by remember { mutableStateOf(false) }
   var pendingUnlockAction by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -683,7 +697,9 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
 
         Screen.ADMIN_PORTAL -> {
           val adminClaimState = rememberAdminClaimState()
-          val hasAdminAccess = adminClaimState.hasAdminClaim || isAdminUser
+          val hasAdminAccess = adminClaimState.hasAdminClaim ||
+            isAdminUser ||
+            cloudAdminDiagnostic?.hasWriteReadyAuth == true
           if (hasAdminAccess) {
             LaunchedEffect(Unit) {
               if (cloudAdminDiagnostic == null) {
@@ -719,6 +735,9 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
               onDeletePastExam = { viewModel.adminDeletePastExam(it) },
               onPublishAnnouncement = { t, m, c, u, onResult ->
                 viewModel.adminPublishAnnouncement(t, m, c, u, onResult)
+              },
+              onUpdateAnnouncement = { ann, onResult ->
+                viewModel.adminUpdateAnnouncement(ann, onResult)
               },
               onResetSeedData = { viewModel.adminResetData() },
               onUpdateUserRole = { userId, role -> viewModel.updateUserRole(userId, role) },

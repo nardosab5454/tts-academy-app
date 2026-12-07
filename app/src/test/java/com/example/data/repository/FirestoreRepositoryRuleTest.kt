@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import com.example.base.FirestoreEmulatorTestBase
+import com.example.data.firestore.CloudErrorCategory
+import com.example.data.firestore.CloudWriteException
 import com.example.data.firestore.FirestoreRepository
 import com.example.data.firestore.model.FirestoreQuizAttempt
 import com.example.data.firestore.model.FirestoreStudyNote
@@ -212,8 +214,126 @@ class FirestoreRepositoryRuleTest : FirestoreEmulatorTestBase() {
       )
     }
     assertTrue(result.isFailure)
+    val cloudEx = result.exceptionOrNull() as? CloudWriteException
+    assertNotNull("Expected CloudWriteException for student write denial", cloudEx)
+    assertEquals(CloudErrorCategory.MISSING_ADMIN_PERMISSIONS, cloudEx?.category)
     val ex = checkNotNull(result.exceptionOrNull()?.unwrapFirestoreException())
     assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, ex.code)
+  }
+
+  @Test
+  fun adminAuthorization_allMechanisms_andCategorizedErrors_verified(): Unit = runBlocking {
+    val suffix = UUID.randomUUID().toString().take(6).uppercase()
+    val invitedEmail = "invited_$suffix@ttsacademy.edu"
+
+    // 1. Primary admin passes verifyAdminEligibility and can invite a secondary admin
+    signInVerifiedTestUser(ADMIN_EMAIL)
+    val primaryRepo = FirestoreRepository(firestore)
+    val primaryEligibility = withTimeout(DEFAULT_TIMEOUT_MS) { primaryRepo.verifyAdminEligibility() }
+    assertTrue(primaryEligibility.isAuthenticated)
+    assertTrue(primaryEligibility.isPrimaryAdminEmail)
+    assertTrue(primaryEligibility.isEmailVerified)
+    assertTrue(primaryEligibility.isAuthorizedAdmin)
+
+    assertTrue(
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        primaryRepo.saveAdminInvite(invitedEmail, "Computer Science")
+      }.isSuccess
+    )
+
+    // 2. Invalid document data is caught immediately with INVALID_DOCUMENT_DATA category
+    val invalidCourseRes = withTimeout(DEFAULT_TIMEOUT_MS) {
+      primaryRepo.saveCourse(
+        CourseEntity(
+          id = "C_BAD_$suffix",
+          code = "",
+          title = "   ",
+          description = "Missing required fields",
+          category = "STEM",
+          iconName = "school",
+          isPublished = true
+        )
+      )
+    }
+    assertTrue(invalidCourseRes.isFailure)
+    val invalidCourseEx = invalidCourseRes.exceptionOrNull() as? CloudWriteException
+    assertEquals(CloudErrorCategory.INVALID_DOCUMENT_DATA, invalidCourseEx?.category)
+
+    val invalidAnnRes = withTimeout(DEFAULT_TIMEOUT_MS) {
+      primaryRepo.saveAnnouncement(
+        AnnouncementEntity(
+          id = "ANN_BAD_$suffix",
+          title = "",
+          message = "Missing title",
+          category = "EXAM",
+          isUrgent = false,
+          isPublished = true
+        )
+      )
+    }
+    assertTrue(invalidAnnRes.isFailure)
+    val invalidAnnEx = invalidAnnRes.exceptionOrNull() as? CloudWriteException
+    assertEquals(CloudErrorCategory.INVALID_DOCUMENT_DATA, invalidAnnEx?.category)
+
+    // 3. Invited admin (without primary email or user doc yet) passes verifyAdminEligibility and can publish, edit, and delete announcements & courses
+    signInVerifiedTestUser(invitedEmail)
+    val invitedRepo = FirestoreRepository(firestore)
+    val invitedEligibility = withTimeout(DEFAULT_TIMEOUT_MS) { invitedRepo.verifyAdminEligibility() }
+    assertTrue(invitedEligibility.isAuthenticated)
+    assertTrue(invitedEligibility.isInvitedAdmin)
+    assertTrue(invitedEligibility.isAuthorizedAdmin)
+
+    val annId = "ANN_LIFECYCLE_$suffix"
+    val createdAnn = AnnouncementEntity(
+      id = annId,
+      title = "Orientation Schedule",
+      message = "Freshman orientation starts Monday.",
+      category = "ACADEMIC",
+      isUrgent = false,
+      isPublished = true
+    )
+    assertTrue(
+      "Invited admin should publish announcement",
+      withTimeout(DEFAULT_TIMEOUT_MS) { invitedRepo.saveAnnouncement(createdAnn, isNewDocument = true) }.isSuccess
+    )
+    val editedAnn = createdAnn.copy(
+      title = "Orientation Schedule (Updated)",
+      message = "Freshman orientation starts Tuesday at 9:00 AM.",
+      category = "EXAM",
+      isUrgent = true
+    )
+    assertTrue(
+      "Invited admin should edit announcement preserving createdAt",
+      withTimeout(DEFAULT_TIMEOUT_MS) { invitedRepo.saveAnnouncement(editedAnn, isNewDocument = false) }.isSuccess
+    )
+
+    // 4. Student can read the updated announcement (cross-device sync) and is denied edits/deletes
+    signInVerifiedTestUser(ALICE_EMAIL)
+    val studentRepo = FirestoreRepository(firestore)
+    val studentEligibility = withTimeout(DEFAULT_TIMEOUT_MS) { studentRepo.verifyAdminEligibility() }
+    assertTrue(studentEligibility.isAuthenticated)
+    assertFalse(studentEligibility.isAuthorizedAdmin)
+
+    val studentFetchedAnns = withTimeout(DEFAULT_TIMEOUT_MS) { studentRepo.fetchLatestAnnouncements() }
+    assertTrue(studentFetchedAnns.isSuccess)
+    val syncedAnn = studentFetchedAnns.getOrThrow().firstOrNull { it.id == annId }
+    assertNotNull("Student should receive updated announcement from Firestore", syncedAnn)
+    assertEquals("Orientation Schedule (Updated)", syncedAnn?.title)
+    assertEquals(true, syncedAnn?.isUrgent)
+
+    val studentDeleteRes = withTimeout(DEFAULT_TIMEOUT_MS) { studentRepo.deleteAnnouncement(annId) }
+    assertTrue(studentDeleteRes.isFailure)
+    assertEquals(
+      CloudErrorCategory.MISSING_ADMIN_PERMISSIONS,
+      (studentDeleteRes.exceptionOrNull() as? CloudWriteException)?.category
+    )
+
+    // 5. Invited admin can delete the announcement
+    signInVerifiedTestUser(invitedEmail)
+    assertTrue(
+      "Invited admin should delete announcement",
+      withTimeout(DEFAULT_TIMEOUT_MS) { invitedRepo.deleteAnnouncement(annId) }.isSuccess
+    )
   }
 
   @Test

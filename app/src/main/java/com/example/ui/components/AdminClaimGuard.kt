@@ -150,6 +150,9 @@ fun rememberAdminClaimState(
     }
 
     status = try {
+      if (forceRefresh) {
+        runCatching { user.reload().await() }
+      }
       val tokenResult = user.getIdToken(forceRefresh).await()
       val claimSource = extractAdminClaimSource(tokenResult.claims)
       if (claimSource != null) {

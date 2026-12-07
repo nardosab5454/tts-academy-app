@@ -99,6 +99,7 @@ import androidx.compose.ui.unit.sp
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import com.example.BuildConfig
+import com.example.data.firestore.FirestoreRepository
 import com.example.data.local.model.AccessCodeEntity
 import com.example.data.local.model.UserEntity
 import com.example.ui.components.DetailTopBar
@@ -173,7 +174,9 @@ fun ProfileScreen(
   var showAllAdminCodes by remember { mutableStateOf(false) }
   val adminClaimState = rememberAdminClaimState()
   val isAdminRole = user?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN")
-  val hasAdminAccess = adminClaimState.hasAdminClaim || isAdminRole
+  val fbUser = FirebaseAuth.getInstance().currentUser
+  val isVerifiedPrimaryAdmin = fbUser != null && fbUser.isEmailVerified && FirestoreRepository.isPrimaryAdminEmail(fbUser.email)
+  val hasAdminAccess = adminClaimState.hasAdminClaim || isAdminRole || isVerifiedPrimaryAdmin
 
   LazyColumn(
     modifier = modifier
