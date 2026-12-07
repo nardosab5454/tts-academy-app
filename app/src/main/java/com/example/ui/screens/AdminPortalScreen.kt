@@ -70,6 +70,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.data.firestore.CloudAdminDiagnostic
 import com.example.data.local.model.AccessCodeEntity
 import com.example.data.local.model.AnnouncementEntity
@@ -168,7 +169,7 @@ fun AdminPortalScreen(
   ) {
     DetailTopBar(
       title = "Administrator Portal",
-      subtitle = "Curriculum, Content & Roles Management",
+      subtitle = "Curriculum, Content & Roles • v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
       onBackClick = onBackClick,
       onRefreshClick = onSyncCloud,
       isRefreshing = isSyncing
@@ -824,7 +825,7 @@ private fun AdminOverviewTab(
               color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-              text = "DB: ${cloudDiagnostic.databaseId}",
+              text = "DB: ${cloudDiagnostic.databaseId} • App v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,

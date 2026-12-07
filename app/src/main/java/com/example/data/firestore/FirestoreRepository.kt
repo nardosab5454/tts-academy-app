@@ -2,6 +2,7 @@ package com.example.data.firestore
 
 import android.content.Context
 import android.util.Log
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.firestore.model.FirestoreAccessCode
 import com.example.data.firestore.model.FirestoreAnnouncement
@@ -58,6 +59,7 @@ data class CloudAdminDiagnostic(
 ) {
   fun toCopyableReport(): String = buildString {
     appendLine("TTS Academy Cloud Admin Diagnostic")
+    appendLine("App Build: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}, ${BuildConfig.BUILD_TYPE})")
     appendLine("Email: ${signedInEmail ?: "Not signed in"}")
     appendLine("Email Verified: $isEmailVerified")
     appendLine("Firebase UID: ${signedInUid ?: "none"}")

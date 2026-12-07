@@ -98,6 +98,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
+import com.example.BuildConfig
 import com.example.data.local.model.AccessCodeEntity
 import com.example.data.local.model.UserEntity
 import com.example.ui.components.DetailTopBar
@@ -1274,6 +1275,12 @@ fun ProfileScreen(
             text = "Dedicated to crafting world-class digital learning solutions for Ethiopian higher education.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
+          )
+          Spacer(modifier = Modifier.height(6.dp))
+          Text(
+            text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.primary
           )
         }
       }
