@@ -63,10 +63,8 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     configureAppCheck(this, intent)
-    window.setFlags(
-      android.view.WindowManager.LayoutParams.FLAG_SECURE,
-      android.view.WindowManager.LayoutParams.FLAG_SECURE
-    )
+    // Default to FLAG_SECURE until an authenticated admin session is confirmed
+    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
     enableEdgeToEdge()
     setContent {
       val viewModel: MainViewModel = viewModel()
@@ -79,14 +77,26 @@ class MainActivity : ComponentActivity() {
       }
 
       MyApplicationTheme(darkTheme = darkTheme) {
-        AppContent(viewModel = viewModel)
+        AppContent(
+          viewModel = viewModel,
+          onAllowScreenshotsChange = { allowScreenshots ->
+            if (allowScreenshots) {
+              window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+              window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+          }
+        )
       }
     }
   }
 }
 
 @Composable
-fun AppContent(viewModel: MainViewModel) {
+fun AppContent(
+  viewModel: MainViewModel,
+  onAllowScreenshotsChange: (Boolean) -> Unit = {}
+) {
   var firebaseUser by remember { mutableStateOf(FirebaseAuth.getInstance().currentUser) }
 
   DisposableEffect(Unit) {
@@ -101,6 +111,16 @@ fun AppContent(viewModel: MainViewModel) {
 
   val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
   val isAuthenticating by viewModel.isAuthenticating.collectAsStateWithLifecycle()
+  val adminClaimState = rememberAdminClaimState()
+
+  val allowAdminScreenshots = firebaseUser != null && (
+    currentUser?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN") ||
+      adminClaimState.hasAdminClaim
+  )
+
+  LaunchedEffect(allowAdminScreenshots) {
+    onAllowScreenshotsChange(allowAdminScreenshots)
+  }
 
   LaunchedEffect(firebaseUser?.uid) {
     val user = firebaseUser
