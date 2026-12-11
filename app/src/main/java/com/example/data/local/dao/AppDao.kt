@@ -52,6 +52,9 @@ interface UserDao {
 
   @Query("DELETE FROM users WHERE id = :userId")
   suspend fun deleteUserById(userId: String)
+
+  @Query("DELETE FROM users")
+  suspend fun deleteAllUsers()
 }
 
 @Dao
@@ -152,7 +155,7 @@ interface QuestionDao {
   @Query("SELECT * FROM questions")
   suspend fun getAllQuestions(): List<QuestionEntity>
 
-  @Query("SELECT * FROM questions WHERE questionText LIKE '%' || :query || '%' OR explanationGeneral LIKE '%' || :query || '%'")
+  @Query("SELECT * FROM questions WHERE isPublished = 1 AND (questionText LIKE '%' || :query || '%' ESCAPE '\\' OR explanationGeneral LIKE '%' || :query || '%' ESCAPE '\\')")
   suspend fun searchQuestions(query: String): List<QuestionEntity>
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -203,7 +206,7 @@ interface NoteDao {
   @Query("SELECT * FROM notes WHERE courseId = :courseId ORDER BY chapterNumber ASC, createdAt ASC")
   suspend fun getNotesForCourse(courseId: String): List<NoteEntity>
 
-  @Query("SELECT * FROM notes WHERE title LIKE '%' || :query || '%' OR contentMarkdown LIKE '%' || :query || '%' OR summary LIKE '%' || :query || '%' ORDER BY chapterNumber ASC, createdAt ASC")
+  @Query("SELECT * FROM notes WHERE isPublished = 1 AND (title LIKE '%' || :query || '%' ESCAPE '\\' OR contentMarkdown LIKE '%' || :query || '%' ESCAPE '\\' OR summary LIKE '%' || :query || '%' ESCAPE '\\') ORDER BY chapterNumber ASC, createdAt ASC")
   suspend fun searchNotes(query: String): List<NoteEntity>
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -295,6 +298,9 @@ interface QuizAttemptDao {
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun insertAttempt(attempt: QuizAttemptEntity)
+
+  @Query("DELETE FROM quiz_attempts")
+  suspend fun deleteAllAttempts()
 }
 
 @Dao
@@ -313,6 +319,9 @@ interface BookmarkDao {
 
   @Query("DELETE FROM bookmarks WHERE id = :id")
   suspend fun deleteBookmarkById(id: String)
+
+  @Query("DELETE FROM bookmarks")
+  suspend fun deleteAllBookmarks()
 }
 
 @Dao

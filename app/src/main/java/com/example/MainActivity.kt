@@ -119,7 +119,7 @@ fun AppContent(
     fb.isEmailVerified && FirestoreRepository.isPrimaryAdminEmail(fb.email)
   } == true
 
-  val allowAdminScreenshots = firebaseUser != null && (
+  val allowAdminScreenshots = firebaseUser != null && currentUser != null && (
     currentUser?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN") ||
       adminClaimState.hasAdminClaim ||
       cloudAdminDiagnostic?.hasWriteReadyAuth == true ||

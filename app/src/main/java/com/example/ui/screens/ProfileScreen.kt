@@ -923,7 +923,11 @@ fun ProfileScreen(
                   ) {
                     Button(
                       onClick = {
-                        clipboardManager.setText(AnnotatedString(lastAdminGeneratedCode ?: ""))
+                        com.example.util.SecurityUtils.copySensitiveText(
+                          context = context,
+                          label = "TTS Access Code",
+                          value = lastAdminGeneratedCode ?: ""
+                        )
                         isCodeCopied = true
                       },
                       shape = RoundedCornerShape(10.dp),
@@ -948,7 +952,20 @@ fun ProfileScreen(
                             "Your student access code for TTS Academy is: $lastAdminGeneratedCode\n\nThis single-use code unlocks all university academic materials permanently on your device."
                           )
                         }
-                        context.startActivity(Intent.createChooser(shareIntent, "Share Student Passcode"))
+                        try {
+                          context.startActivity(
+                            Intent.createChooser(shareIntent, "Share Student Passcode").apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                          )
+                        } catch (_: Exception) {
+                          com.example.util.SecurityUtils.copySensitiveText(
+                            context = context,
+                            label = "TTS Access Code",
+                            value = lastAdminGeneratedCode ?: ""
+                          )
+                          isCodeCopied = true
+                        }
                       },
                       shape = RoundedCornerShape(10.dp),
                       modifier = Modifier.weight(1f)
@@ -1044,7 +1061,13 @@ fun ProfileScreen(
 
                         Row {
                           IconButton(
-                            onClick = { clipboardManager.setText(AnnotatedString(item.code)) },
+                            onClick = {
+                              com.example.util.SecurityUtils.copySensitiveText(
+                                context = context,
+                                label = "TTS Access Code",
+                                value = item.code
+                              )
+                            },
                             modifier = Modifier.size(32.dp)
                           ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(16.dp))

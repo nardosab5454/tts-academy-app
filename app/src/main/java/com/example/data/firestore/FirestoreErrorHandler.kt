@@ -1,6 +1,8 @@
 package com.example.data.firestore
 
 import android.util.Log
+import com.example.BuildConfig
+import com.example.util.SecurityUtils
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import org.json.JSONArray
@@ -29,13 +31,15 @@ fun handleFirestoreError(exception: Throwable, operationType: OperationType, pat
   val providerInfoList = currentUser?.providerData?.map { provider ->
     JSONObject().apply {
       put("providerId", provider.providerId)
-      put("email", provider.email)
+      if (BuildConfig.DEBUG) {
+        put("email", SecurityUtils.redactEmail(provider.email))
+      }
     }
   } ?: emptyList()
 
   val authInfoJson = JSONObject().apply {
     put("userId", currentUser?.uid)
-    put("email", currentUser?.email)
+    put("email", SecurityUtils.redactEmail(currentUser?.email))
     put("emailVerified", currentUser?.isEmailVerified)
     put("tenantId", currentUser?.tenantId)
     put("providerInfo", JSONArray(providerInfoList))
@@ -50,6 +54,10 @@ fun handleFirestoreError(exception: Throwable, operationType: OperationType, pat
   }
 
   val jsonString = errorInfoJson.toString()
-  Log.e("FirestoreError", "Firestore Error: $jsonString", exception)
+  if (BuildConfig.DEBUG) {
+    Log.e("FirestoreError", "Firestore Error: $jsonString", exception)
+  } else {
+    Log.e("FirestoreError", "Firestore Error (${firestoreEx?.code?.name ?: "ERR"}) on ${operationType.value} ${path ?: "unknown"}")
+  }
   return jsonString
 }

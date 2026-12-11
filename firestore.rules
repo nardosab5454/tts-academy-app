@@ -69,7 +69,13 @@ service cloud.firestore {
       return id is string &&
         id.size() > 3 &&
         id.size() <= 150 &&
-        id.matches('^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$');
+        id.lower() == id &&
+        id.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isValidAccessCodeId(code) {
+      return code is string &&
+        code.matches('^[A-Z0-9_-]{6}$');
     }
 
     function hasInvitedEmailDoc(cleanEmail) {
@@ -131,7 +137,7 @@ service cloud.firestore {
         ]) &&
         d.userId == docId &&
         d.email is string && d.email.size() > 3 && d.email.size() <= 150 &&
-        d.name is string && d.name.size() > 0 && d.name.size() <= 100 &&
+        d.name is string && d.name.trim().size() > 0 && d.name.size() <= 100 &&
         d.role is string && d.role in ['STUDENT', 'ADMIN', 'SUPER_ADMIN'] &&
         d.isPremium is bool &&
         (!('department' in d) || d.department == null || (d.department is string && d.department.size() <= 150)) &&
@@ -154,11 +160,11 @@ service cloud.firestore {
         afterCode.redeemedByUserId == request.auth.uid;
     }
 
-    function canOwnerRedeemCode(d) {
-      return d.isPremium == true &&
+    function canOwnerRedeemCode(d, e) {
+      return (!('isPremium' in e) || e.isPremium != true) &&
+        d.isPremium == true &&
         'activationCode' in d &&
-        d.activationCode is string &&
-        isValidId(d.activationCode) &&
+        isValidAccessCodeId(d.activationCode) &&
         exists(/databases/$(database)/documents/access_codes/$(d.activationCode)) &&
         verifyCodeRedemption(d.activationCode);
     }
@@ -189,7 +195,7 @@ service cloud.firestore {
         sameEmail &&
         sameRole && (
           (samePremium && sameCode) ||
-          canOwnerRedeemCode(d)
+          canOwnerRedeemCode(d, e)
         );
     }
 
@@ -271,8 +277,8 @@ service cloud.firestore {
         d.id == noteId &&
         d.userId == userId &&
         d.courseId is string && isValidId(d.courseId) &&
-        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
-        d.content is string && d.content.size() > 0 && d.content.size() <= 20000 &&
+        d.title is string && d.title.trim().size() > 0 && d.title.size() <= 200 &&
+        d.content is string && d.content.trim().size() > 0 && d.content.size() <= 20000 &&
         (!('tags' in d) || d.tags == null || (d.tags is list && d.tags.size() <= 20)) &&
         d.createdAt is timestamp;
     }
@@ -281,8 +287,8 @@ service cloud.firestore {
       return d.keys().hasAll(['id', 'title', 'content', 'isUrgent', 'isPublished', 'createdAt']) &&
         d.keys().hasOnly(['id', 'title', 'content', 'message', 'category', 'author', 'isUrgent', 'isPublished', 'createdAt', 'updatedAt']) &&
         d.id == docId &&
-        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
-        d.content is string && d.content.size() > 0 && d.content.size() <= 5000 &&
+        d.title is string && d.title.trim().size() > 0 && d.title.size() <= 200 &&
+        d.content is string && d.content.trim().size() > 0 && d.content.size() <= 5000 &&
         (!('message' in d) || d.message == null || (d.message is string && d.message.size() <= 5000)) &&
         (!('category' in d) || d.category == null || (d.category is string && d.category.size() <= 50)) &&
         (!('author' in d) || d.author == null || (d.author is string && d.author.size() <= 100)) &&
@@ -300,10 +306,10 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         d.id == docId &&
-        d.code is string && d.code.size() > 0 && d.code.size() <= 50 &&
-        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        d.code is string && d.code.trim().size() > 0 && d.code.size() <= 50 &&
+        d.title is string && d.title.trim().size() > 0 && d.title.size() <= 200 &&
         (!('description' in d) || d.description == null || (d.description is string && d.description.size() <= 2000)) &&
-        d.category is string && d.category.size() > 0 && d.category.size() <= 100 &&
+        d.category is string && d.category.trim().size() > 0 && d.category.size() <= 100 &&
         (!('iconName' in d) || d.iconName == null || (d.iconName is string && d.iconName.size() <= 60)) &&
         (!('totalQuestions' in d) || d.totalQuestions == null || (d.totalQuestions is int && d.totalQuestions >= 0 && d.totalQuestions <= 100000)) &&
         (!('totalNotes' in d) || d.totalNotes == null || (d.totalNotes is int && d.totalNotes >= 0 && d.totalNotes <= 100000)) &&
@@ -318,7 +324,7 @@ service cloud.firestore {
         d.keys().hasOnly(['id', 'courseId', 'title', 'description', 'orderIndex', 'createdAt', 'updatedAt']) &&
         d.id == docId &&
         d.courseId is string && isValidId(d.courseId) &&
-        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        d.title is string && d.title.trim().size() > 0 && d.title.size() <= 200 &&
         (!('description' in d) || d.description == null || (d.description is string && d.description.size() <= 2000)) &&
         d.orderIndex is int && d.orderIndex >= 0 && d.orderIndex <= 10000 &&
         d.createdAt is timestamp &&
@@ -337,9 +343,9 @@ service cloud.firestore {
         d.id == docId &&
         d.courseId is string && isValidId(d.courseId) &&
         d.topicId is string && isValidId(d.topicId) &&
-        d.questionText is string && d.questionText.size() > 0 && d.questionText.size() <= 5000 &&
-        d.optionA is string && d.optionA.size() > 0 && d.optionA.size() <= 1000 &&
-        d.optionB is string && d.optionB.size() > 0 && d.optionB.size() <= 1000 &&
+        d.questionText is string && d.questionText.trim().size() > 0 && d.questionText.size() <= 5000 &&
+        d.optionA is string && d.optionA.trim().size() > 0 && d.optionA.size() <= 1000 &&
+        d.optionB is string && d.optionB.trim().size() > 0 && d.optionB.size() <= 1000 &&
         (!('optionC' in d) || d.optionC == null || (d.optionC is string && d.optionC.size() <= 1000)) &&
         (!('optionD' in d) || d.optionD == null || (d.optionD is string && d.optionD.size() <= 1000)) &&
         d.correctAnswer is string && d.correctAnswer in ['A', 'B', 'C', 'D'] &&
@@ -368,7 +374,7 @@ service cloud.firestore {
         d.id == docId &&
         d.courseId is string && isValidId(d.courseId) &&
         d.topicId is string && isValidId(d.topicId) &&
-        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        d.title is string && d.title.trim().size() > 0 && d.title.size() <= 200 &&
         d.chapterNumber is int && d.chapterNumber >= 1 && d.chapterNumber <= 500 &&
         (!('summary' in d) || d.summary == null || (d.summary is string && d.summary.size() <= 5000)) &&
         (!('keyFormulas' in d) || d.keyFormulas == null || (d.keyFormulas is string && d.keyFormulas.size() <= 10000)) &&
@@ -389,11 +395,11 @@ service cloud.firestore {
         ]) &&
         d.id == docId &&
         d.courseId is string && isValidId(d.courseId) &&
-        d.university is string && d.university.size() > 0 && d.university.size() <= 150 &&
-        d.academicYear is string && d.academicYear.size() > 0 && d.academicYear.size() <= 50 &&
+        d.university is string && d.university.trim().size() > 0 && d.university.size() <= 150 &&
+        d.academicYear is string && d.academicYear.trim().size() > 0 && d.academicYear.size() <= 50 &&
         (!('semester' in d) || d.semester == null || (d.semester is string && d.semester.size() <= 50)) &&
-        d.examType is string && d.examType.size() > 0 && d.examType.size() <= 50 &&
-        d.title is string && d.title.size() > 0 && d.title.size() <= 200 &&
+        d.examType is string && d.examType.trim().size() > 0 && d.examType.size() <= 50 &&
+        d.title is string && d.title.trim().size() > 0 && d.title.size() <= 200 &&
         (!('instructions' in d) || d.instructions == null || (d.instructions is string && d.instructions.size() <= 5000)) &&
         (!('totalQuestions' in d) || d.totalQuestions == null || (d.totalQuestions is int && d.totalQuestions >= 0 && d.totalQuestions <= 1000)) &&
         (!('durationMinutes' in d) || d.durationMinutes == null || (d.durationMinutes is int && d.durationMinutes > 0 && d.durationMinutes <= 600)) &&
@@ -562,17 +568,17 @@ service cloud.firestore {
 
     // 6-character access codes for single-use unlock verification
     match /access_codes/{code} {
-      allow get: if isSignedIn() && isValidId(code);
+      allow get: if isSignedIn() && isValidAccessCodeId(code);
       allow list: if isAdmin();
-      allow create: if isSignedIn() && isValidId(code) && isAdmin() && isValidAccessCode(request.resource.data, code) && isValidCreateTimestamp(request.resource.data.createdAt);
+      allow create: if isSignedIn() && isValidAccessCodeId(code) && isAdmin() && isValidAccessCode(request.resource.data, code) && isValidCreateTimestamp(request.resource.data.createdAt);
       allow update: if isSignedIn() &&
-        isValidId(code) &&
+        isValidAccessCodeId(code) &&
         isValidAccessCode(request.resource.data, code) &&
         isValidUpdateCreatedAt(request.resource.data, resource.data) && (
           canStudentRedeemAccessCode(code, request.resource.data, resource.data) ||
           isAdmin()
         );
-      allow delete: if isSignedIn() && isValidId(code) && isAdmin();
+      allow delete: if isSignedIn() && isValidAccessCodeId(code) && isAdmin();
     }
   }
 }

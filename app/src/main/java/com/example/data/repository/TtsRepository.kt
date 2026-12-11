@@ -17,6 +17,7 @@ import com.example.data.local.model.TopicEntity
 import com.example.data.local.model.UserEntity
 import com.example.data.local.model.UserPreferenceEntity
 import com.example.util.NetworkConnectivityObserver
+import com.example.util.SecurityUtils
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -100,6 +101,15 @@ class TtsRepository(
   val isDeviceUnlocked: StateFlow<Boolean> = _isDeviceUnlocked.asStateFlow()
 
   private val secureRandom = SecureRandom()
+  private val redemptionLock = Any()
+  private var failedRedemptionCount = 0
+  private var redemptionCooldownUntilMs = 0L
+
+  companion object {
+    private const val MAX_FAILED_REDEMPTIONS = 5
+    private const val REDEMPTION_COOLDOWN_MS = 60_000L
+    private val ACCESS_CODE_PATTERN = Regex("^[A-Z0-9_-]{6}$")
+  }
 
   private fun currentFirebaseUser(): com.google.firebase.auth.FirebaseUser? = try {
     FirebaseAuth.getInstance().currentUser
@@ -437,7 +447,7 @@ class TtsRepository(
       if (existingSelf != null) {
         val updatedSelf = existingSelf.copy(
           role = resolvedRole,
-          isPremium = existingSelf.isPremium || isAdmin || cloudSelf.isPremium,
+          isPremium = isAdmin || cloudSelf.isPremium,
           department = cloudSelf.department.ifBlank { existingSelf.department },
           studentId = cloudSelf.studentId.ifBlank { existingSelf.studentId }
         )
@@ -551,7 +561,7 @@ class TtsRepository(
               val normalizedRole = when (profile.role.trim().uppercase()) {
                 "SUPER_ADMIN" -> "SUPER_ADMIN"
                 "ADMIN" -> "ADMIN"
-                else -> profile.role.ifBlank { existing?.role ?: "STUDENT" }
+                else -> "STUDENT"
               }
               val isPrem = profile.isPremium || isAdmin
               val currentUid = _currentUser.value?.id
@@ -567,7 +577,7 @@ class TtsRepository(
                   role = normalizedRole,
                   department = profile.department.ifBlank { existing.department },
                   studentId = profile.studentId.ifBlank { existing.studentId },
-                  isPremium = existing.isPremium || isPrem
+                  isPremium = isPrem
                 )
                 userDao.updateUser(updated)
                 if (currentUid == cleanId) {
@@ -798,6 +808,15 @@ class TtsRepository(
     _currentUser.value = null
     prefDao.setPreference(UserPreferenceEntity("active_user_id", ""))
     _isDeviceUnlocked.value = false
+    synchronized(redemptionLock) {
+      failedRedemptionCount = 0
+      redemptionCooldownUntilMs = 0L
+    }
+    // Wipe user-scoped and admin-scoped cached tables to prevent cross-account leakage on shared devices
+    userDao.deleteAllUsers()
+    accessCodeDao.deleteAllAccessCodes()
+    quizAttemptDao.deleteAllAttempts()
+    bookmarkDao.deleteAllBookmarks()
   }
 
   suspend fun syncFirebaseUser(
@@ -905,6 +924,9 @@ class TtsRepository(
 
   suspend fun deleteCourse(courseId: String) = withContext(Dispatchers.IO) {
     val courseTopics = topicDao.getTopicsForCourse(courseId)
+    val courseQuestions = questionDao.getQuestionsForCourse(courseId)
+    val courseNotes = noteDao.getNotesForCourse(courseId)
+    val courseExams = pastExamDao.getPastExamsForCourse(courseId)
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to delete courses from cloud.")
@@ -912,6 +934,15 @@ class TtsRepository(
       fs.deleteCourse(courseId).getOrElse { throw it }
       courseTopics.forEach { topic ->
         try { fs.deleteTopic(topic.id) } catch (_: Exception) {}
+      }
+      courseQuestions.forEach { question ->
+        try { fs.deleteQuestion(question.id) } catch (_: Exception) {}
+      }
+      courseNotes.forEach { note ->
+        try { fs.deleteNote(note.id) } catch (_: Exception) {}
+      }
+      courseExams.forEach { exam ->
+        try { fs.deletePastExam(exam.id) } catch (_: Exception) {}
       }
     }
     courseDao.deleteCourse(courseId)
@@ -963,7 +994,9 @@ class TtsRepository(
   fun getAllQuestionsFlow(): Flow<List<QuestionEntity>> = questionDao.getAllQuestionsFlow()
 
   suspend fun searchQuestions(query: String): List<QuestionEntity> = withContext(Dispatchers.IO) {
-    questionDao.searchQuestions(query)
+    val safeQuery = SecurityUtils.escapeSqlLikeQuery(query)
+    if (safeQuery.isEmpty()) return@withContext emptyList()
+    questionDao.searchQuestions(safeQuery)
   }
 
   suspend fun saveQuestion(question: QuestionEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
@@ -1025,7 +1058,9 @@ class TtsRepository(
   }
 
   suspend fun searchNotes(query: String): List<NoteEntity> = withContext(Dispatchers.IO) {
-    noteDao.searchNotes(query)
+    val safeQuery = SecurityUtils.escapeSqlLikeQuery(query)
+    if (safeQuery.isEmpty()) return@withContext emptyList()
+    noteDao.searchNotes(safeQuery)
   }
 
   suspend fun saveNote(note: NoteEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
@@ -1290,21 +1325,51 @@ class TtsRepository(
     }
   }
 
+  private fun recordFailedRedemptionAttempt(nowMs: Long) {
+    synchronized(redemptionLock) {
+      failedRedemptionCount += 1
+      if (failedRedemptionCount >= MAX_FAILED_REDEMPTIONS) {
+        redemptionCooldownUntilMs = nowMs + REDEMPTION_COOLDOWN_MS
+        failedRedemptionCount = 0
+      }
+    }
+  }
+
   suspend fun redeemAccessCode(userId: String, userEmail: String, rawCode: String): Result<Boolean> = withContext(Dispatchers.IO) {
+    val attemptTime = System.currentTimeMillis()
+    val cooldownRemainingMs = synchronized(redemptionLock) {
+      (redemptionCooldownUntilMs - attemptTime).coerceAtLeast(0L)
+    }
+    if (cooldownRemainingMs > 0L) {
+      val remainingSec = ((cooldownRemainingMs + 999L) / 1000L).coerceAtLeast(1L)
+      return@withContext Result.failure(
+        Exception("Too many invalid access code attempts. Please wait ${remainingSec}s before trying again.")
+      )
+    }
+
+    val cleanCode = rawCode.trim().uppercase()
+    if (!ACCESS_CODE_PATTERN.matches(cleanCode)) {
+      recordFailedRedemptionAttempt(attemptTime)
+      return@withContext Result.failure(
+        Exception("Access code must be 6 characters using letters A-Z, digits 0-9, '-' or '_'.")
+      )
+    }
     if (!isNetworkConnected()) {
       return@withContext Result.failure(Exception("Active internet connection required to validate access code. Please connect to the internet."))
-    }
-    val cleanCode = rawCode.trim().uppercase()
-    if (cleanCode.length != 6) {
-      return@withContext Result.failure(Exception("Access code must be exactly 6 characters."))
     }
     val fs = firestoreRepository ?: return@withContext Result.failure(Exception("Backend service unavailable. Please check your connection."))
 
     // Atomic server verification in Firestore
     val cloudResult = fs.redeemCloudAccessCode(cleanCode, userId, userEmail)
     if (cloudResult.isFailure) {
+      recordFailedRedemptionAttempt(System.currentTimeMillis())
       val err = cloudResult.exceptionOrNull()
       return@withContext Result.failure(err ?: Exception("Access code validation failed on server."))
+    }
+
+    synchronized(redemptionLock) {
+      failedRedemptionCount = 0
+      redemptionCooldownUntilMs = 0L
     }
 
     val now = System.currentTimeMillis()
@@ -1337,12 +1402,13 @@ class TtsRepository(
 
   suspend fun deleteAccessCode(code: String) = withContext(Dispatchers.IO) {
     firestoreRepository?.let { fs ->
-      if (FirebaseAuth.getInstance().currentUser != null) {
-        val res = fs.deleteAccessCode(code)
-        if (res.isFailure) {
-          val err = res.exceptionOrNull()?.message ?: "Unknown cloud error"
-          throw IllegalStateException("Failed to delete access code from cloud database: $err")
-        }
+      if (FirebaseAuth.getInstance().currentUser == null) {
+        throw IllegalStateException("Google Administrator sign-in required to delete access codes from cloud.")
+      }
+      val res = fs.deleteAccessCode(code)
+      if (res.isFailure) {
+        val err = res.exceptionOrNull()?.message ?: "Unknown cloud error"
+        throw IllegalStateException("Failed to delete access code from cloud database: $err")
       }
     }
     accessCodeDao.deleteAccessCode(code)

@@ -63,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -2242,7 +2243,7 @@ private fun AdminAccessCodesTab(
   onGenerateCode: (note: String, format: String, customCode: String?, onResult: (String, String?) -> Unit) -> Unit,
   onDeleteCode: (String) -> Unit
 ) {
-  val clipboardManager = LocalClipboardManager.current
+  val context = LocalContext.current
   var noteInput by remember { mutableStateOf("Freshman Semester Pass") }
   var selectedFormat by remember { mutableStateOf("ALPHANUMERIC") }
   var customCodeInput by remember { mutableStateOf("") }
@@ -2449,7 +2450,11 @@ private fun AdminAccessCodesTab(
 
                 Button(
                   onClick = {
-                    clipboardManager.setText(AnnotatedString(lastGeneratedCode ?: ""))
+                    com.example.util.SecurityUtils.copySensitiveText(
+                      context = context,
+                      label = "TTS Access Code",
+                      value = lastGeneratedCode ?: ""
+                    )
                     isCopied = true
                   },
                   colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
@@ -2548,7 +2553,13 @@ private fun AdminAccessCodesTab(
 
             Row(verticalAlignment = Alignment.CenterVertically) {
               IconButton(
-                onClick = { clipboardManager.setText(AnnotatedString(item.code)) }
+                onClick = {
+                  com.example.util.SecurityUtils.copySensitiveText(
+                    context = context,
+                    label = "TTS Access Code",
+                    value = item.code
+                  )
+                }
               ) {
                 Icon(Icons.Default.ContentCopy, contentDescription = "Copy Code", tint = MaterialTheme.colorScheme.onSurfaceVariant)
               }

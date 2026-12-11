@@ -1459,3 +1459,154 @@ test("Mixed-case email owner update and full abebewottee admin lifecycle pass cl
   await assertSucceeds(abebeDb.collection("announcements").doc("ann_full_1").delete());
 });
 
+test("Hardened access codes, canonical lowercase invites, and non-whitespace field validation", async () => {
+  const abebeDb = verifiedAdminContext("abebe_sec_uid", "abebewottee@gmail.com").firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@ttsacademy.edu",
+    email_verified: true,
+  }).firestore();
+  const now = new Date();
+  const future = new Date(Date.now() + 60 * 60 * 1000);
+
+  // 1. Malformed access code IDs are rejected on get & create
+  await assertFails(aliceDb.collection("access_codes").doc("BAD").get());
+  await assertFails(aliceDb.collection("access_codes").doc("pass12").get());
+  await assertFails(
+    abebeDb.collection("access_codes").doc("pass12").set({
+      code: "pass12",
+      createdByAdminId: "abebe_sec_uid",
+      isRedeemed: false,
+      redeemedByUserId: "",
+      redeemedByEmail: "",
+      note: "Lowercase should fail",
+      createdAt: now,
+      expiresAt: future,
+    })
+  );
+
+  // 2. Seed two valid access codes; already-premium student CANNOT burn a second unused code
+  await assertSucceeds(
+    abebeDb.collection("access_codes").doc("PASS11").set({
+      code: "PASS11",
+      createdByAdminId: "abebe_sec_uid",
+      isRedeemed: false,
+      redeemedByUserId: "",
+      redeemedByEmail: "",
+      note: "Pass 1",
+      createdAt: now,
+      expiresAt: future,
+    })
+  );
+  await assertSucceeds(
+    abebeDb.collection("access_codes").doc("PASS22").set({
+      code: "PASS22",
+      createdByAdminId: "abebe_sec_uid",
+      isRedeemed: false,
+      redeemedByUserId: "",
+      redeemedByEmail: "",
+      note: "Pass 2",
+      createdAt: now,
+      expiresAt: future,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "alice@ttsacademy.edu",
+      name: "Alice Student",
+      role: "STUDENT",
+      department: "AAU",
+      isPremium: false,
+      activationCode: "",
+      createdAt: now,
+    })
+  );
+
+  // First redemption succeeds
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const codeRef = aliceDb.collection("access_codes").doc("PASS11");
+      const userRef = aliceDb.collection("users").doc(ALICE_UID);
+      await tx.get(codeRef);
+      await tx.get(userRef);
+      tx.update(codeRef, {
+        isRedeemed: true,
+        redeemedByUserId: ALICE_UID,
+        redeemedByEmail: "alice@ttsacademy.edu",
+        redeemedAt: new Date(),
+      });
+      tx.update(userRef, {
+        isPremium: true,
+        activationCode: "PASS11",
+        updatedAt: new Date(),
+      });
+    })
+  );
+
+  // Second redemption by already-premium Alice is DENIED (prevents burning unused passes)
+  await assertFails(
+    aliceDb.runTransaction(async (tx) => {
+      const codeRef = aliceDb.collection("access_codes").doc("PASS22");
+      const userRef = aliceDb.collection("users").doc(ALICE_UID);
+      await tx.get(codeRef);
+      await tx.get(userRef);
+      tx.update(codeRef, {
+        isRedeemed: true,
+        redeemedByUserId: ALICE_UID,
+        redeemedByEmail: "alice@ttsacademy.edu",
+        redeemedAt: new Date(),
+      });
+      tx.update(userRef, {
+        isPremium: true,
+        activationCode: "PASS22",
+        updatedAt: new Date(),
+      });
+    })
+  );
+
+  // 3. Mixed-case / uppercase admin_invites document ID is DENIED (canonical lowercase only)
+  await assertFails(
+    abebeDb.collection("admin_invites").doc("Faculty@TTSAcademy.edu").set({
+      email: "Faculty@TTSAcademy.edu",
+      department: "Science",
+      invitedBy: "abebe_sec_uid",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    abebeDb.collection("admin_invites").doc("faculty@ttsacademy.edu").set({
+      email: "faculty@ttsacademy.edu",
+      department: "Science",
+      invitedBy: "abebe_sec_uid",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // 4. Whitespace-only titles/content are rejected on courses and announcements
+  await assertFails(
+    abebeDb.collection("courses").doc("C_BLANK").set({
+      id: "C_BLANK",
+      code: "   ",
+      title: "   ",
+      category: "STEM",
+      isPublished: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    abebeDb.collection("announcements").doc("ANN_BLANK").set({
+      id: "ANN_BLANK",
+      title: "   ",
+      content: "   ",
+      isUrgent: false,
+      isPublished: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+

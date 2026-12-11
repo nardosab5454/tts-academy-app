@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
-import android.os.Environment
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.example.data.local.model.CourseEntity
@@ -33,8 +32,8 @@ object ExamPdfGenerator {
     course: CourseEntity?,
     questions: List<QuestionEntity>
   ): Result<File> {
+    val pdfDocument = PdfDocument()
     return try {
-      val pdfDocument = PdfDocument()
 
       val titlePaint = Paint().apply {
         color = Color.rgb(10, 37, 64) // Academic Blue
@@ -248,30 +247,58 @@ object ExamPdfGenerator {
       drawFooter(pageNumber)
       pdfDocument.finishPage(page)
 
-      // Save PDF file to strictly confined downloads directory
+      // Save PDF file to strictly confined app-private internal storage (never shared external storage)
       val safeTitle = exam.title.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(30).ifBlank { "Exam" }
       val safeYear = exam.academicYear.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(20).ifBlank { "Paper" }
       val fileName = "TTS_Academy_${safeTitle}_${safeYear}.pdf"
 
-      val targetDir = (context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        ?: File(context.filesDir, "downloads")).apply { mkdirs() }
+      val targetDir = File(context.filesDir, "downloads").apply { mkdirs() }
 
       val canonicalBase = targetDir.canonicalPath
       val pdfFile = File(targetDir, fileName)
       if (!pdfFile.canonicalPath.startsWith(canonicalBase + File.separator)) {
-        pdfDocument.close()
         throw SecurityException("Invalid PDF output path.")
       }
       FileOutputStream(pdfFile).use { out ->
         pdfDocument.writeTo(out)
       }
-      pdfDocument.close()
 
       Log.i(TAG, "Generated exam PDF (${pdfFile.length()} bytes)")
       Result.success(pdfFile)
     } catch (e: Exception) {
       Log.e(TAG, "Failed to generate exam PDF", e)
       Result.failure(e)
+    } finally {
+      try {
+        pdfDocument.close()
+      } catch (_: Exception) {}
+    }
+  }
+
+  /**
+   * Removes cached examination PDFs from app-private downloads storage (called on sign-out).
+   */
+  fun clearGeneratedPdfs(context: Context) {
+    try {
+      val internalDir = File(context.filesDir, "downloads")
+      if (internalDir.exists() && internalDir.isDirectory) {
+        internalDir.listFiles()?.forEach { file ->
+          if (file.isFile && file.name.endsWith(".pdf", ignoreCase = true)) {
+            file.delete()
+          }
+        }
+      }
+      // Also remove any legacy PDFs written to external downloads by prior versions
+      val legacyExternalDir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+      if (legacyExternalDir != null && legacyExternalDir.exists() && legacyExternalDir.isDirectory) {
+        legacyExternalDir.listFiles()?.forEach { file ->
+          if (file.isFile && file.name.startsWith("TTS_Academy_") && file.name.endsWith(".pdf", ignoreCase = true)) {
+            file.delete()
+          }
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not clean temporary exam PDFs: ${e.message}")
     }
   }
 

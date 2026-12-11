@@ -58,6 +58,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.AcademicBluePrimary
 import com.example.ui.theme.AcademicCobalt
@@ -417,18 +418,24 @@ fun onGoogleSignInClicked(
       onAuthCancelled()
     } catch (e: Exception) {
       val errorMsg = e.message ?: ""
-      Log.e("Auth", "Google Sign-In failed: $errorMsg", e)
-      if (errorMsg.contains("DEVELOPER_ERROR", ignoreCase = true) || errorMsg.contains("10:") || errorMsg.contains("statusCode=10")) {
-        Log.e(
-          "Auth",
-          "DEVELOPER_ERROR (statusCode 10): Google Play Services rejected the connection. " +
-            "Ensure package name (com.aistudio.ttsacademy.krvmtq) matches, SHA-1 (31:1F:32:F9:0F:D6:DB:41:1D:E7:B1:1E:FF:81:33:91:D2:9C:C0:28) " +
-            "and SHA-256 (7F:0F:B9:E5:1E:D1:4D:26:9B:74:05:60:61:73:62:18:9D:F6:A8:29:55:0F:15:1C:4C:9E:46:35:78:2B:20:44) fingerprints " +
-            "are registered in Firebase Console -> Project Settings -> Android Apps, and Google Sign-In is enabled in Firebase Authentication."
-        )
-        onAuthError("Google Sign-In configuration error (DEVELOPER_ERROR). Please verify SHA fingerprints and Google provider in Firebase Console.")
+      if (BuildConfig.DEBUG) {
+        Log.e("Auth", "Google Sign-In failed: $errorMsg", e)
       } else {
-        onAuthError(e.localizedMessage ?: "Sign in failed")
+        Log.e("Auth", "Google Sign-In failed (${e.javaClass.simpleName})")
+      }
+      if (errorMsg.contains("DEVELOPER_ERROR", ignoreCase = true) || errorMsg.contains("10:") || errorMsg.contains("statusCode=10")) {
+        if (BuildConfig.DEBUG) {
+          Log.e(
+            "Auth",
+            "DEVELOPER_ERROR (statusCode 10): Verify package name and registered SHA-1/SHA-256 signing fingerprints in Firebase Console."
+          )
+        }
+        onAuthError("Google Sign-In configuration error. Please contact your TTS Academy administrator.")
+      } else {
+        onAuthError(
+          if (BuildConfig.DEBUG) (e.localizedMessage ?: "Sign in failed")
+          else "Unable to complete Google Sign-In. Please check your connection and try again."
+        )
       }
     }
   }

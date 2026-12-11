@@ -392,5 +392,156 @@ class ExampleRobolectricTest {
     dbFile.delete()
     Unit
   }
+
+  @Test
+  fun `verify signOut wipes sensitive local tables while preserving offline curriculum`() = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.AppDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    com.example.data.local.AppDatabase.populateDatabase(db)
+    val repo = com.example.data.repository.TtsRepository(db)
+    repo.initialize()
+
+    // Seed user-specific and admin-specific records in Room
+    repo.syncFirebaseUser(
+      uid = "admin_session_uid",
+      email = "abebewottee@gmail.com",
+      name = "Admin User",
+      role = "ADMIN",
+      isPremium = true,
+      isEmailVerifiedOverride = true
+    )
+    db.accessCodeDao().insertAccessCode(
+      com.example.data.local.model.AccessCodeEntity(
+        code = "SEC123",
+        createdAt = System.currentTimeMillis(),
+        expiresAt = System.currentTimeMillis() + 60_000L,
+        createdByAdminId = "admin_session_uid",
+        isRedeemed = false,
+        note = "Test Vault Key"
+      )
+    )
+    repo.recordQuizAttempt(
+      com.example.data.local.model.QuizAttemptEntity(
+        id = "att_wipe_1",
+        userId = "admin_session_uid",
+        courseId = "MATH_101",
+        courseTitle = "Calculus I",
+        topicId = "T_1",
+        topicTitle = "Limits",
+        examId = null,
+        isExamMode = false,
+        totalQuestions = 5,
+        correctCount = 5,
+        incorrectCount = 0,
+        scorePercent = 100,
+        timeSpentSeconds = 45,
+        answersJson = ""
+      )
+    )
+    repo.toggleBookmark("admin_session_uid", "NOTE", "note_1", "MATH_101", "Calculus I", "Limits")
+
+    assertTrue(db.userDao().getAllUsers().isNotEmpty())
+    assertTrue(db.accessCodeDao().getAllAccessCodes().isNotEmpty())
+    assertTrue(db.quizAttemptDao().getAttemptsForUser("admin_session_uid").isNotEmpty())
+
+    // Sign out must wipe sensitive account/admin/progress tables while preserving offline curriculum
+    repo.signOut()
+
+    org.junit.Assert.assertNull(repo.currentUser.value)
+    assertTrue("All cached users must be wiped on sign-out", db.userDao().getAllUsers().isEmpty())
+    assertTrue("All cached access codes must be wiped on sign-out", db.accessCodeDao().getAllAccessCodes().isEmpty())
+    assertTrue("All quiz attempts must be wiped on sign-out", db.quizAttemptDao().getAttemptsForUser("admin_session_uid").isEmpty())
+    assertEquals(0, db.bookmarkDao().isBookmarked("admin_session_uid", "note_1"))
+    assertTrue("Offline curriculum courses must remain available", db.courseDao().getCount() > 0)
+
+    db.close()
+  }
+
+  @Test
+  fun `verify SecurityUtils redacts emails and search escapes SQL wildcards while filtering unpublished content`() = kotlinx.coroutines.runBlocking {
+    assertEquals("a***@gmail.com", com.example.util.SecurityUtils.redactEmail("abebewottee@gmail.com"))
+    assertEquals("none", com.example.util.SecurityUtils.redactEmail(""))
+    assertEquals("***", com.example.util.SecurityUtils.redactEmail("not-an-email"))
+    assertEquals("100\\%\\_score\\\\path", com.example.util.SecurityUtils.escapeSqlLikeQuery("100%_score\\path"))
+
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.AppDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    val repo = com.example.data.repository.TtsRepository(db)
+
+    repo.saveNote(
+      com.example.data.local.model.NoteEntity(
+        id = "NOTE_PUB_1",
+        courseId = "MATH_101",
+        topicId = "T_1",
+        title = "Published 100% Algebra Guide",
+        summary = "Public algebra note",
+        contentMarkdown = "Public content",
+        isPublished = true
+      )
+    )
+    repo.saveNote(
+      com.example.data.local.model.NoteEntity(
+        id = "NOTE_DRAFT_1",
+        courseId = "MATH_101",
+        topicId = "T_1",
+        title = "Draft Secret Exam Answers",
+        summary = "Unpublished draft",
+        contentMarkdown = "Hidden draft content",
+        isPublished = false
+      )
+    )
+
+    // Wildcard '%' must not match all notes, and unpublished drafts must not be returned
+    val wildcardMatches = repo.searchNotes("%")
+    assertEquals(1, wildcardMatches.size)
+    assertEquals("NOTE_PUB_1", wildcardMatches[0].id)
+
+    val draftMatches = repo.searchNotes("Draft Secret")
+    assertTrue("Unpublished draft notes must be excluded from student search", draftMatches.isEmpty())
+
+    db.close()
+  }
+
+  @Test
+  fun `verify redeemAccessCode enforces format validation and brute-force cooldown`() = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.AppDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    val repo = com.example.data.repository.TtsRepository(db)
+
+    // 5 malformed attempts should trigger the 60s brute-force cooldown
+    repeat(5) { idx ->
+      val res = repo.redeemAccessCode("stu_1", "stu_1@tts.edu", "BAD!$idx")
+      assertTrue("Malformed code attempt #$idx must fail", res.isFailure)
+      assertTrue(
+        "Malformed code must return format error",
+        res.exceptionOrNull()?.message?.contains("6 characters", ignoreCase = true) == true
+      )
+    }
+
+    // 6th attempt even with valid format must be blocked by cooldown
+    val throttled = repo.redeemAccessCode("stu_1", "stu_1@tts.edu", "PASS99")
+    assertTrue("6th attempt must be blocked by cooldown", throttled.isFailure)
+    assertTrue(
+      "Error must indicate too many invalid attempts",
+      throttled.exceptionOrNull()?.message?.contains("Too many invalid", ignoreCase = true) == true
+    )
+
+    // Signing out resets throttle cleanly for next user
+    repo.signOut()
+    val afterSignOut = repo.redeemAccessCode("stu_2", "stu_2@tts.edu", "PASS99")
+    assertTrue(
+      "After sign-out, cooldown resets and checks network connectivity",
+      afterSignOut.exceptionOrNull()?.message?.contains("internet", ignoreCase = true) == true
+    )
+
+    db.close()
+  }
 }
+
 

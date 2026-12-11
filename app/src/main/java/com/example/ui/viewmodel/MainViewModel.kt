@@ -337,11 +337,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun clearSessionOnFirebaseSignOut() {
     viewModelScope.launch {
-      _cloudAdminDiagnostic.value = null
-      _lastAdminError.value = null
-      repository.signOut()
-      _currentScreen.value = Screen.DASHBOARD
-      screenBackStack.clear()
+      withContext(NonCancellable) {
+        resetLocalSessionState()
+        repository.signOut()
+      }
     }
   }
 
@@ -400,11 +399,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     _viewedAnnouncementIds.value = _viewedAnnouncementIds.value + currentIds
   }
 
-  val allUsers: StateFlow<List<UserEntity>> = repository.getAllUsersFlow()
-    .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+  val allUsers: StateFlow<List<UserEntity>> = kotlinx.coroutines.flow.combine(
+    repository.getAllUsersFlow(),
+    currentUser
+  ) { users, user ->
+    if (repository.isAdminRole(user?.role)) users else emptyList()
+  }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-  val allAccessCodes: StateFlow<List<AccessCodeEntity>> = repository.getAllAccessCodesFlow()
-    .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+  val allAccessCodes: StateFlow<List<AccessCodeEntity>> = kotlinx.coroutines.flow.combine(
+    repository.getAllAccessCodesFlow(),
+    currentUser
+  ) { codes, user ->
+    if (repository.isAdminRole(user?.role)) codes else emptyList()
+  }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
   // Selected item states
   private val _selectedCourse = MutableStateFlow<CourseEntity?>(null)
@@ -592,12 +599,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     return false
   }
 
+  private fun resetLocalSessionState() {
+    syncAuthJob?.cancel()
+    syncingUid = null
+    aiStreamJob?.cancel()
+    searchJob?.cancel()
+    userAttemptsJob?.cancel()
+    userBookmarksJob?.cancel()
+    userDownloadsJob?.cancel()
+    courseTopicsJob?.cancel()
+    courseNotesJob?.cancel()
+    coursePastExamsJob?.cancel()
+
+    _cloudAdminDiagnostic.value = null
+    _lastAdminError.value = null
+    _selectedCourse.value = null
+    _courseTopics.value = emptyList()
+    _courseNotes.value = emptyList()
+    _coursePastExams.value = emptyList()
+    _selectedNote.value = null
+    _selectedExam.value = null
+    _activeQuiz.value = ActiveQuizState()
+    _userAttempts.value = emptyList()
+    _userBookmarks.value = emptyList()
+    _weakTopics.value = emptyList()
+    _downloadedKeys.value = emptySet()
+    _viewedAnnouncementIds.value = emptySet()
+    _searchQuery.value = ""
+    _searchCourseResults.value = emptyList()
+    _searchNoteResults.value = emptyList()
+    _searchQuestionResults.value = emptyList()
+    _chatCourseId.value = null
+    clearAiTutorState()
+    com.example.util.ExamPdfGenerator.clearGeneratedPdfs(getApplication())
+    _currentScreen.value = Screen.DASHBOARD
+    screenBackStack.clear()
+  }
+
   fun signOut() {
     viewModelScope.launch {
       withContext(NonCancellable) {
-        syncAuthJob?.cancel()
-        syncingUid = null
-        _cloudAdminDiagnostic.value = null
+        resetLocalSessionState()
         try {
           androidx.credentials.CredentialManager.create(getApplication())
             .clearCredentialState(androidx.credentials.ClearCredentialStateRequest())
@@ -606,8 +648,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           FirebaseAuth.getInstance().signOut()
         } catch (_: Exception) {}
         repository.signOut()
-        _currentScreen.value = Screen.DASHBOARD
-        screenBackStack.clear()
       }
     }
   }
@@ -805,12 +845,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     contextLabel: String? = null,
     onResult: ((String) -> Unit)? = null
   ) {
-    val cleanPrompt = prompt.trim()
+    if (currentUser.value == null) {
+      showMessage("Please sign in to use the AI Study Tutor.")
+      return
+    }
+    val cleanPrompt = prompt.trim().take(4000)
     if (cleanPrompt.isBlank()) return
+    val safeContextInfo = contextInfo?.trim()?.take(4000)
 
-    if (!contextInfo.isNullOrBlank()) {
-      _pinnedContextTitle.value = contextLabel ?: courseTitle ?: "Focused Academic Item"
-      _pinnedContextSnippet.value = contextInfo
+    if (!safeContextInfo.isNullOrBlank()) {
+      _pinnedContextTitle.value = (contextLabel ?: courseTitle ?: "Focused Academic Item").take(140)
+      _pinnedContextSnippet.value = safeContextInfo
     }
     val resolvedCourse = resolveActiveChatCourse(courseTitle)
     if (resolvedCourse != null && _chatCourseId.value == null) {
@@ -818,7 +863,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val activeMode = _selectedTutorMode.value
-    val contextPayload = buildStudentChatContext(courseTitle, contextInfo)
+    val contextPayload = buildStudentChatContext(courseTitle, safeContextInfo)
     val badgeText = buildString {
       if (_includeAppContext.value) {
         append(resolvedCourse?.code ?: contextPayload.activeCourseTitle ?: "Live Context")
@@ -1050,11 +1095,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun isCurrentUserUnlocked(): Boolean {
+    val user = currentUser.value ?: return false
+    return user.isPremium || repository.isAdminRole(user.role)
+  }
+
   fun downloadExamPdf(
     context: android.content.Context,
     exam: PastExamEntity,
     course: CourseEntity?
   ) {
+    if (!isCurrentUserUnlocked()) {
+      showMessage("Active academic access pass required to export examination PDFs.")
+      return
+    }
     viewModelScope.launch {
       try {
         val examQuestions = repository.getQuestionsForExamYear(exam.courseId, exam.academicYear)
@@ -1089,6 +1143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private var courseTopicsJob: Job? = null
   private var courseNotesJob: Job? = null
   private var coursePastExamsJob: Job? = null
+  private var searchJob: Job? = null
 
   private fun loadUserData(userId: String? = null) {
     val uid = userId ?: currentUser.value?.id ?: return
@@ -1141,6 +1196,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       onComplete?.invoke(false)
       return
     }
+    if (!isCurrentUserUnlocked()) {
+      showMessage("Active academic access pass required to download courses for offline study.")
+      onComplete?.invoke(false)
+      return
+    }
     if (!isOnline.value) {
       showMessage("Active internet connection required to download courses for offline study.")
       onComplete?.invoke(false)
@@ -1165,6 +1225,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val user = currentUser.value
     if (user == null) {
       showMessage("Please sign in to download notes.")
+      onComplete?.invoke(false)
+      return
+    }
+    if (!isCurrentUserUnlocked()) {
+      showMessage("Active academic access pass required to download lecture notes.")
       onComplete?.invoke(false)
       return
     }
@@ -1194,6 +1259,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       onComplete?.invoke(false)
       return
     }
+    if (!isCurrentUserUnlocked()) {
+      showMessage("Active academic access pass required to download past examinations.")
+      onComplete?.invoke(false)
+      return
+    }
     if (!isOnline.value) {
       showMessage("Active internet connection required to download past examinations.")
       onComplete?.invoke(false)
@@ -1217,6 +1287,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val user = currentUser.value
     if (user == null) {
       showMessage("Please sign in to download quizzes.")
+      onComplete?.invoke(false)
+      return
+    }
+    if (!isCurrentUserUnlocked()) {
+      showMessage("Active academic access pass required to download quizzes.")
       onComplete?.invoke(false)
       return
     }
@@ -1400,7 +1475,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val incorrect = (total - correct).coerceAtLeast(0)
     val scorePercent = ((correct * 100) / total).coerceIn(0, 100)
     val timeSpent = ((System.currentTimeMillis() - current.startTimeMillis) / 1000).toInt()
-    val userId = currentUser.value?.id ?: "student_1"
+    val userId = currentUser.value?.id ?: return
 
     val attempt = QuizAttemptEntity(
       id = "att_" + UUID.randomUUID().toString().take(8),
@@ -1496,22 +1571,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   // --- Search ---
   fun onSearchQueryChanged(query: String) {
-    _searchQuery.value = query
-    if (query.isBlank()) {
+    val boundedQuery = query.take(120)
+    _searchQuery.value = boundedQuery
+    searchJob?.cancel()
+    if (boundedQuery.isBlank()) {
       _searchCourseResults.value = emptyList()
       _searchNoteResults.value = emptyList()
       _searchQuestionResults.value = emptyList()
       return
     }
 
-    viewModelScope.launch {
+    searchJob = viewModelScope.launch {
+      val trimmed = boundedQuery.trim()
       _searchCourseResults.value = publishedCourses.value.filter {
-        it.title.contains(query, ignoreCase = true) ||
-          it.code.contains(query, ignoreCase = true) ||
-          it.description.contains(query, ignoreCase = true)
+        it.title.contains(trimmed, ignoreCase = true) ||
+          it.code.contains(trimmed, ignoreCase = true) ||
+          it.description.contains(trimmed, ignoreCase = true)
       }
-      _searchNoteResults.value = repository.searchNotes(query)
-      _searchQuestionResults.value = repository.searchQuestions(query)
+      _searchNoteResults.value = repository.searchNotes(trimmed)
+      _searchQuestionResults.value = repository.searchQuestions(trimmed)
     }
   }
 
