@@ -1743,18 +1743,62 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
 
   fun observeQuizAttempts(userId: String): Flow<List<FirestoreQuizAttempt>> = observeUserQuizAttempts(userId)
 
+  private fun DocumentSnapshot.toFirestoreStudyNote(): FirestoreStudyNote {
+    val rawTags = get("tags") as? List<*>
+    val cleanTags = rawTags?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } } ?: emptyList()
+    return FirestoreStudyNote(
+      id = getString("id").orEmpty().ifBlank { id },
+      userId = getString("userId").orEmpty(),
+      courseId = getString("courseId").orEmpty(),
+      title = getString("title").orEmpty(),
+      content = getString("content").orEmpty(),
+      tags = cleanTags,
+      createdAt = getTimestamp("createdAt")
+    )
+  }
+
+  fun observeUserStudyNotes(userId: String): Flow<List<FirestoreStudyNote>> = callbackFlow {
+    if (userId.isBlank()) {
+      trySend(emptyList())
+      close()
+      return@callbackFlow
+    }
+    val colRef = db.collection("users").document(userId).collection("notes")
+    val listener = colRef.addSnapshotListener { snapshot, error ->
+      if (error != null) {
+        Log.w("FirestoreRepo", "Transient error observing personal study notes: ${error.message}")
+        close(error)
+        return@addSnapshotListener
+      }
+      if (snapshot != null) {
+        val notes = snapshot.documents
+          .map { it.toFirestoreStudyNote() }
+          .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+        trySend(notes)
+      }
+    }
+    awaitClose { listener.remove() }
+  }
+
   suspend fun createStudyNote(note: FirestoreStudyNote): Result<String> = withContext(Dispatchers.IO) {
     val uid = requireUserId()
-    val noteId = note.id.ifBlank { "note_${UUID.randomUUID().toString().replace("-", "")}" }
+    val cleanTitle = note.title.trim().take(200)
+    val cleanContent = note.content.trim().take(20_000)
+    val cleanCourseId = note.courseId.trim().ifBlank { "GENERAL" }
+    if (cleanTitle.isEmpty() || cleanContent.isEmpty()) {
+      return@withContext Result.failure(IllegalArgumentException("Note title and content cannot be empty."))
+    }
+    val noteId = note.id.trim().ifBlank { "note_${UUID.randomUUID().toString().replace("-", "")}" }
+    val cleanTags = note.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(20)
     val docRef = db.collection("users").document(uid).collection("notes").document(noteId)
     try {
       val payload = hashMapOf(
         "id" to noteId,
         "userId" to uid,
-        "courseId" to note.courseId,
-        "title" to note.title,
-        "content" to note.content,
-        "tags" to note.tags,
+        "courseId" to cleanCourseId,
+        "title" to cleanTitle,
+        "content" to cleanContent,
+        "tags" to cleanTags,
         "createdAt" to FieldValue.serverTimestamp()
       )
       docRef.set(payload).await()
@@ -1763,6 +1807,58 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.CREATE, docRef.path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun updateStudyNote(note: FirestoreStudyNote): Result<Unit> = withContext(Dispatchers.IO) {
+    val uid = requireUserId()
+    val noteId = note.id.trim()
+    val cleanTitle = note.title.trim().take(200)
+    val cleanContent = note.content.trim().take(20_000)
+    val cleanCourseId = note.courseId.trim().ifBlank { "GENERAL" }
+    if (noteId.isEmpty() || cleanTitle.isEmpty() || cleanContent.isEmpty()) {
+      return@withContext Result.failure(IllegalArgumentException("Valid note ID, title, and content are required."))
+    }
+    val cleanTags = note.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(20)
+    val docRef = db.collection("users").document(uid).collection("notes").document(noteId)
+    try {
+      val existingCreatedAt = note.createdAt
+        ?: docRef.get().await().getTimestamp("createdAt")
+        ?: Timestamp.now()
+      val payload = hashMapOf(
+        "id" to noteId,
+        "userId" to uid,
+        "courseId" to cleanCourseId,
+        "title" to cleanTitle,
+        "content" to cleanContent,
+        "tags" to cleanTags,
+        "createdAt" to existingCreatedAt
+      )
+      docRef.set(payload).await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteStudyNote(noteId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    val uid = requireUserId()
+    val cleanId = noteId.trim()
+    if (cleanId.isEmpty()) {
+      return@withContext Result.failure(IllegalArgumentException("Note ID is required."))
+    }
+    val docRef = db.collection("users").document(uid).collection("notes").document(cleanId)
+    try {
+      docRef.delete().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, docRef.path)
       Result.failure(e)
     }
   }

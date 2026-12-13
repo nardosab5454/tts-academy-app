@@ -3,19 +3,30 @@ package com.example
 import com.example.data.remote.GeminiTutorService
 import com.example.data.remote.TutorContextPayload
 import com.example.data.remote.TutorMode
+import com.google.firebase.ai.type.ThinkingLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class GeminiTutorServiceTest {
 
   @Test
   fun tutorModes_mapToExpectedGeminiModelIds() {
     assertEquals("gemini-4-hydrogen", TutorMode.HYDROGEN.modelName)
-    assertEquals("gemini-3.1-flash-lite", TutorMode.FLASH_LITE.modelName)
+    assertEquals("gemini-3.5-flash-lite", TutorMode.FLASH_LITE.modelName)
     assertEquals("gemini-4-argon", TutorMode.ARGON.modelName)
-    assertEquals("gemini-4-carbon", TutorMode.CARBON.modelName)
+    assertEquals("gemini-3.8-flash", TutorMode.CARBON.modelName)
+
+    assertEquals(ThinkingLevel.LOW, TutorMode.HYDROGEN.thinkingLevel)
+    assertEquals(ThinkingLevel.MINIMAL, TutorMode.FLASH_LITE.thinkingLevel)
+    assertEquals(ThinkingLevel.LOW, TutorMode.ARGON.thinkingLevel)
+    assertEquals(ThinkingLevel.LOW, TutorMode.CARBON.thinkingLevel)
   }
 
   @Test
@@ -84,5 +95,48 @@ class GeminiTutorServiceTest {
     assertEquals(2, sanitized.size)
     assertEquals("user", sanitized[0].role)
     assertEquals("model", sanitized[1].role)
+  }
+
+  @Test
+  fun parseFlashcardsJson_parsesStructuredDeckAndSkipsBlankCards() {
+    val rawJson = """
+      ```json
+      {
+        "cards": [
+          {
+            "front": "State the Fundamental Theorem of Calculus (Part 1).",
+            "back": "If F(x) = integral from a to x of f(t) dt, then F'(x) = f(x).",
+            "hint": "Links differentiation and integration.",
+            "tag": "Theorem"
+          },
+          {
+            "front": "",
+            "back": "Should be ignored because front is empty",
+            "hint": "",
+            "tag": "Invalid"
+          },
+          {
+            "front": "Derivative of sin(x)?",
+            "back": "cos(x)",
+            "hint": "Trigonometric differentiation",
+            "tag": "Formula"
+          }
+        ]
+      }
+      ```
+    """.trimIndent()
+
+    val cards = GeminiTutorService.parseFlashcardsJson(
+      rawJson = rawJson,
+      courseId = "MATH_101",
+      courseCode = "MATH 101"
+    )
+
+    assertEquals(2, cards.size)
+    assertEquals("MATH_101", cards[0].courseId)
+    assertEquals("MATH 101", cards[0].courseCode)
+    assertEquals("Theorem", cards[0].tag)
+    assertTrue(cards[0].isAiGenerated)
+    assertEquals("cos(x)", cards[1].backAnswer)
   }
 }

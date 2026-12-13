@@ -41,10 +41,12 @@ import com.example.ui.screens.BookmarksScreen
 import com.example.ui.screens.CourseDetailScreen
 import com.example.ui.screens.CoursesScreen
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.FlashcardsScreen
 import com.example.ui.screens.NoteDetailScreen
 import com.example.ui.screens.NotesScreen
 import com.example.ui.screens.PastExamDetailScreen
 import com.example.ui.screens.PastExamsScreen
+import com.example.ui.screens.PersonalNotesScreen
 import com.example.ui.screens.PremiumGateScreen
 import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.ProgressScreen
@@ -53,6 +55,7 @@ import com.example.ui.screens.QuizScreen
 import com.example.ui.screens.ReviewAnswersScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SignInScreen
+import com.example.ui.screens.StudyToolsScreen
 import com.example.ui.components.UnlockMaterialsDialog
 import com.example.util.configureAppCheck
 import com.example.ui.theme.MyApplicationTheme
@@ -199,6 +202,11 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
   val cloudAdminDiagnostic by viewModel.cloudAdminDiagnostic.collectAsStateWithLifecycle()
   val lastAdminError by viewModel.lastAdminError.collectAsStateWithLifecycle()
   val isTestingCloudWrite by viewModel.isTestingCloudWrite.collectAsStateWithLifecycle()
+  val personalStudyNotes by viewModel.personalStudyNotes.collectAsStateWithLifecycle()
+  val isSavingPersonalNote by viewModel.isSavingPersonalNote.collectAsStateWithLifecycle()
+  val aiFlashcards by viewModel.aiFlashcards.collectAsStateWithLifecycle()
+  val isGeneratingFlashcards by viewModel.isGeneratingFlashcards.collectAsStateWithLifecycle()
+  val aiFlashcardsError by viewModel.aiFlashcardsError.collectAsStateWithLifecycle()
 
   val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
@@ -664,7 +672,58 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
                   ?: com.example.data.local.model.TopicEntity(wt.topicId, wt.courseId, wt.topicTitle, "", 0)
                 viewModel.startTopicQuiz(topic, course, false)
               }
-            }
+            },
+            onBackClick = { viewModel.navigateBack() },
+            onOpenFlashcards = { viewModel.navigateTo(Screen.FLASHCARDS) }
+          )
+        }
+
+        Screen.FLASHCARDS -> {
+          FlashcardsScreen(
+            courses = publishedCourses,
+            notes = allPublishedNotes,
+            questions = allQuestions,
+            aiFlashcards = aiFlashcards,
+            isGeneratingAiCards = isGeneratingFlashcards,
+            aiError = aiFlashcardsError,
+            isOnline = isOnline,
+            onGenerateAiDeck = { course, focusTopic ->
+              viewModel.generateAiFlashcards(course, focusTopic)
+            },
+            onClearAiError = { viewModel.clearAiFlashcardsError() },
+            onBackClick = { viewModel.navigateBack() }
+          )
+        }
+
+        Screen.MY_NOTES -> {
+          PersonalNotesScreen(
+            personalNotes = personalStudyNotes,
+            courses = publishedCourses,
+            isSaving = isSavingPersonalNote,
+            onSaveNote = { noteId, courseId, title, content, tags, onDone ->
+              viewModel.savePersonalStudyNote(noteId, courseId, title, content, tags, onDone)
+            },
+            onDeleteNote = { noteId ->
+              viewModel.deletePersonalStudyNote(noteId)
+            },
+            onAskAiTutorWithNote = { note, course ->
+              viewModel.openContextAwareChat(
+                course = course,
+                contextTitle = "Personal Note: ${note.title}",
+                contextSnippet = "${note.title}\n\n${note.content.take(1500)}"
+              )
+            },
+            onBackClick = { viewModel.navigateBack() }
+          )
+        }
+
+        Screen.STUDY_TOOLS -> {
+          StudyToolsScreen(
+            courses = publishedCourses,
+            onSessionCompleted = { summary ->
+              viewModel.showMessage(summary)
+            },
+            onBackClick = { viewModel.navigateBack() }
           )
         }
 

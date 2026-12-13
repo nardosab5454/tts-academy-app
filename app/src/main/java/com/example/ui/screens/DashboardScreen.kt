@@ -26,14 +26,18 @@ import androidx.compose.material.icons.automirrored.filled.Assignment
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -702,6 +706,86 @@ fun DashboardScreen(
       }
     }
 
+    // 5b. Study Toolkit v2.0 (Flashcards, Cloud Notebook, Focus & GPA Studio, Analytics)
+    item {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "Study Toolkit",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onBackground
+          )
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.primaryContainer
+          ) {
+            Text(
+              text = "NEW IN v2.0",
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.6.sp
+              ),
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            )
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+          StudyToolkitTile(
+            icon = Icons.Default.Style,
+            title = "Smart Flashcards",
+            subtitle = "3D Flip & AI Decks",
+            tag = "dashboard_tile_flashcards",
+            onClick = { onNavigate(Screen.FLASHCARDS) },
+            modifier = Modifier.weight(1f)
+          )
+          StudyToolkitTile(
+            icon = Icons.Default.EditNote,
+            title = "My Notebook",
+            subtitle = "Cloud Study Notes",
+            tag = "dashboard_tile_my_notes",
+            onClick = { onNavigate(Screen.MY_NOTES) },
+            modifier = Modifier.weight(1f)
+          )
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+          StudyToolkitTile(
+            icon = Icons.Default.Calculate,
+            title = "Focus & GPA",
+            subtitle = "Pomodoro & 4.0 Scale",
+            tag = "dashboard_tile_study_tools",
+            onClick = { onNavigate(Screen.STUDY_TOOLS) },
+            modifier = Modifier.weight(1f)
+          )
+          StudyToolkitTile(
+            icon = Icons.Default.BarChart,
+            title = "Analytics",
+            subtitle = "Mastery & History",
+            tag = "dashboard_tile_progress",
+            onClick = { onNavigate(Screen.PROGRESS) },
+            modifier = Modifier.weight(1f)
+          )
+        }
+      }
+    }
+
     // 6. Freshman Courses Carousel
     item {
       Row(
@@ -877,6 +961,65 @@ fun FreshmanCourseCard(
           contentDescription = null,
           tint = MaterialTheme.colorScheme.primary,
           modifier = Modifier.size(16.dp)
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun StudyToolkitTile(
+  icon: ImageVector,
+  title: String,
+  subtitle: String,
+  tag: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier
+) {
+  Card(
+    modifier = modifier
+      .clickable(onClick = onClick)
+      .testTag(tag),
+    shape = RoundedCornerShape(18.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    elevation = CardDefaults.cardElevation(2.dp),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(14.dp),
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      Box(
+        modifier = Modifier
+          .size(40.dp)
+          .clip(RoundedCornerShape(12.dp))
+          .background(MaterialTheme.colorScheme.primaryContainer),
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          imageVector = icon,
+          contentDescription = title,
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(20.dp)
+        )
+      }
+      Spacer(modifier = Modifier.width(10.dp))
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = title,
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
         )
       }
     }

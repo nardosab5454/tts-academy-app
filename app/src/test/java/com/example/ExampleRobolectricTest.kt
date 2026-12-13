@@ -542,6 +542,29 @@ class ExampleRobolectricTest {
 
     db.close()
   }
+
+  @Test
+  fun `verify Ethiopian 4_0 GPA calculator computes weighted semester GPA and standing accurately`() {
+    assertEquals(4.0, com.example.ui.screens.EthiopianGpaScale.gradeToPoints("A+"), 0.001)
+    assertEquals(3.75, com.example.ui.screens.EthiopianGpaScale.gradeToPoints("A-"), 0.001)
+    assertEquals(3.5, com.example.ui.screens.EthiopianGpaScale.gradeToPoints("B+"), 0.001)
+    assertEquals(1.75, com.example.ui.screens.EthiopianGpaScale.gradeToPoints("C-"), 0.001)
+    assertEquals(0.0, com.example.ui.screens.EthiopianGpaScale.gradeToPoints("F"), 0.001)
+
+    val entries = listOf(
+      com.example.ui.screens.GpaCourseEntry("1", "MATH 101", 4, "A"),   // 4 * 4.0 = 16.0
+      com.example.ui.screens.GpaCourseEntry("2", "PHYS 101", 3, "B+"),  // 3 * 3.5 = 10.5
+      com.example.ui.screens.GpaCourseEntry("3", "CHEM 101", 3, "A-")   // 3 * 3.75 = 11.25
+    )
+    // Total = 37.75 / 10 = 3.775
+    val gpa = com.example.ui.screens.EthiopianGpaScale.calculateSemesterGpa(entries)
+    assertEquals(3.775, gpa, 0.001)
+    assertEquals("Very Great Distinction", com.example.ui.screens.EthiopianGpaScale.standingLabel(gpa))
+    assertEquals("Great Distinction", com.example.ui.screens.EthiopianGpaScale.standingLabel(3.6))
+    assertEquals("Good Academic Standing", com.example.ui.screens.EthiopianGpaScale.standingLabel(2.8))
+    assertEquals("Academic Warning", com.example.ui.screens.EthiopianGpaScale.standingLabel(1.8))
+    assertEquals("Academic Probation Risk", com.example.ui.screens.EthiopianGpaScale.standingLabel(1.2))
+  }
 }
 
 

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PriorityHigh
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Style
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -73,22 +74,50 @@ fun ProgressScreen(
   weakTopics: List<WeakTopicSummary>,
   courses: List<CourseEntity>,
   onPracticeWeakTopic: (WeakTopicSummary) -> Unit,
+  onBackClick: () -> Unit = {},
+  onOpenFlashcards: () -> Unit = {},
   modifier: Modifier = Modifier
 ) {
-  val totalQuestions = user?.questionsAnsweredCount ?: 0
-  val correctCount = user?.correctAnswersCount ?: 0
-  val accuracy = if (totalQuestions > 0) (correctCount * 100) / totalQuestions else 0
+  val totalFromAttempts = attempts.sumOf { it.totalQuestions }
+  val correctFromAttempts = attempts.sumOf { it.correctCount }
+  val totalQuestions = totalFromAttempts.coerceAtLeast(user?.questionsAnsweredCount ?: 0)
+  val correctCount = correctFromAttempts.coerceAtLeast(user?.correctAnswersCount ?: 0)
+  val accuracy = if (totalQuestions > 0) ((correctCount * 100) / totalQuestions).coerceIn(0, 100) else 0
   val streak = user?.streakDays ?: 1
 
-  LazyColumn(
+  val courseMasteryList = remember(attempts, courses) {
+    attempts
+      .groupBy { it.courseId }
+      .map { (courseId, courseAttempts) ->
+        val courseName = courses.find { it.id == courseId }?.title
+          ?: courseAttempts.firstOrNull()?.courseTitle
+          ?: "General Course"
+        val totalQ = courseAttempts.sumOf { it.totalQuestions }.coerceAtLeast(1)
+        val correctQ = courseAttempts.sumOf { it.correctCount }
+        val pct = ((correctQ * 100) / totalQ).coerceIn(0, 100)
+        Triple(courseName, pct, courseAttempts.size)
+      }
+      .sortedByDescending { it.second }
+  }
+
+  Column(
     modifier = modifier
       .fillMaxSize()
-      .testTag("progress_screen"),
-    contentPadding = PaddingValues(16.dp),
-    verticalArrangement = Arrangement.spacedBy(16.dp)
+      .testTag("progress_screen")
   ) {
-    // 1. Overall Stats Header
-    item {
+    DetailTopBar(
+      title = "Progress & Analytics",
+      subtitle = "Mastery, streaks & quiz history",
+      onBackClick = onBackClick
+    )
+
+    LazyColumn(
+      modifier = Modifier.fillMaxSize(),
+      contentPadding = PaddingValues(16.dp),
+      verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+      // 1. Overall Stats Header
+      item {
       Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -126,6 +155,86 @@ fun ProgressScreen(
             )
           }
         }
+      }
+    }
+
+    // 1b. Course Mastery Breakdown + Flashcards Jump
+    if (courseMasteryList.isNotEmpty()) {
+      item {
+        Card(
+          shape = RoundedCornerShape(16.dp),
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          elevation = CardDefaults.cardElevation(2.dp),
+          modifier = Modifier.fillMaxWidth()
+        ) {
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              Icon(
+                imageVector = Icons.Default.BarChart,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+              )
+              Text(
+                text = "Course Mastery Breakdown",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface
+              )
+            }
+
+            courseMasteryList.forEach { (courseName, pct, attemptCount) ->
+              Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Text(
+                    text = courseName,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                  )
+                  Text(
+                    text = "$pct% ($attemptCount ${if (attemptCount == 1) "quiz" else "quizzes"})",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = if (pct >= 70) SuccessGreen else MaterialTheme.colorScheme.primary
+                  )
+                }
+                LinearProgressIndicator(
+                  progress = { (pct / 100f).coerceIn(0.05f, 1f) },
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                  color = if (pct >= 70) SuccessGreen else MaterialTheme.colorScheme.primary,
+                  trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
+    item {
+      OutlinedButton(
+        onClick = onOpenFlashcards,
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(48.dp)
+          .testTag("progress_open_flashcards_button"),
+        shape = RoundedCornerShape(14.dp)
+      ) {
+        Icon(Icons.Default.Style, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text("Boost Retention with Smart AI Flashcards", fontWeight = FontWeight.Bold)
       }
     }
 
@@ -289,6 +398,7 @@ fun ProgressScreen(
         }
       }
     }
+  }
   }
 }
 

@@ -18,8 +18,10 @@ import com.example.data.firestore.CloudAdminDiagnostic
 import com.example.data.firestore.FirestoreRepository
 import com.example.data.firestore.model.FirestoreBookmark
 import com.example.data.firestore.model.FirestoreQuizAttempt
+import com.example.data.firestore.model.FirestoreStudyNote
 import com.example.data.firestore.model.FirestoreUserProfile
 import com.example.data.remote.GeminiTutorService
+import com.example.data.remote.StudyFlashcard
 import com.example.data.remote.TutorContextPayload
 import com.example.data.remote.TutorMode
 import com.example.data.repository.OfflineCacheStats
@@ -33,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -59,6 +62,9 @@ enum class Screen {
   PROFILE,
   ADMIN_PORTAL,
   AI_TUTOR,
+  FLASHCARDS,
+  MY_NOTES,
+  STUDY_TOOLS,
   AUTH,
   PREMIUM_GATE
 }
@@ -492,6 +498,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   private var aiStreamJob: Job? = null
 
+  // Personal Cloud Study Notebook (v2.0)
+  private val _personalStudyNotes = MutableStateFlow<List<FirestoreStudyNote>>(emptyList())
+  val personalStudyNotes: StateFlow<List<FirestoreStudyNote>> = _personalStudyNotes.asStateFlow()
+
+  private val _isSavingPersonalNote = MutableStateFlow(false)
+  val isSavingPersonalNote: StateFlow<Boolean> = _isSavingPersonalNote.asStateFlow()
+
+  // Smart Flashcards AI Deck Generator (v2.0)
+  private val _aiFlashcards = MutableStateFlow<List<StudyFlashcard>>(emptyList())
+  val aiFlashcards: StateFlow<List<StudyFlashcard>> = _aiFlashcards.asStateFlow()
+
+  private val _isGeneratingFlashcards = MutableStateFlow(false)
+  val isGeneratingFlashcards: StateFlow<Boolean> = _isGeneratingFlashcards.asStateFlow()
+
+  private val _aiFlashcardsError = MutableStateFlow<String?>(null)
+  val aiFlashcardsError: StateFlow<String?> = _aiFlashcardsError.asStateFlow()
+
+  private var aiFlashcardsJob: Job? = null
+
   // Feedback banner / snackbar
   private val _message = MutableStateFlow<String?>(null)
   val message: StateFlow<String?> = _message.asStateFlow()
@@ -553,6 +578,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           _userBookmarks.value = emptyList()
           _weakTopics.value = emptyList()
           _downloadedKeys.value = emptySet()
+          _personalStudyNotes.value = emptyList()
+          _aiFlashcards.value = emptyList()
+          _aiFlashcardsError.value = null
           _offlineCacheStats.value = repository.getOfflineCacheStats(null)
         }
       }
@@ -603,10 +631,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     syncAuthJob?.cancel()
     syncingUid = null
     aiStreamJob?.cancel()
+    aiFlashcardsJob?.cancel()
     searchJob?.cancel()
     userAttemptsJob?.cancel()
     userBookmarksJob?.cancel()
     userDownloadsJob?.cancel()
+    userStudyNotesJob?.cancel()
     courseTopicsJob?.cancel()
     courseNotesJob?.cancel()
     coursePastExamsJob?.cancel()
@@ -624,6 +654,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     _userBookmarks.value = emptyList()
     _weakTopics.value = emptyList()
     _downloadedKeys.value = emptySet()
+    _personalStudyNotes.value = emptyList()
+    _isSavingPersonalNote.value = false
+    _aiFlashcards.value = emptyList()
+    _isGeneratingFlashcards.value = false
+    _aiFlashcardsError.value = null
     _viewedAnnouncementIds.value = emptySet()
     _searchQuery.value = ""
     _searchCourseResults.value = emptyList()
@@ -1140,6 +1175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private var userAttemptsJob: Job? = null
   private var userBookmarksJob: Job? = null
   private var userDownloadsJob: Job? = null
+  private var userStudyNotesJob: Job? = null
   private var courseTopicsJob: Job? = null
   private var courseNotesJob: Job? = null
   private var coursePastExamsJob: Job? = null
@@ -1164,6 +1200,134 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     userDownloadsJob = viewModelScope.launch {
       repository.getDownloadedKeysFlow(uid).collect { keys ->
         _downloadedKeys.value = keys.toSet()
+      }
+    }
+    userStudyNotesJob?.cancel()
+    val signedInUid = FirebaseAuth.getInstance().currentUser?.uid
+    if (signedInUid != null && signedInUid == uid) {
+      userStudyNotesJob = viewModelScope.launch {
+        firestoreRepository.observeUserStudyNotes(uid)
+          .catch { /* Preserve cached notes if listener hits transient offline error */ }
+          .collect { notes ->
+            _personalStudyNotes.value = notes
+          }
+      }
+    }
+  }
+
+  // --- Personal Cloud Study Notebook (v2.0) ---
+
+  fun savePersonalStudyNote(
+    noteId: String?,
+    courseId: String,
+    title: String,
+    content: String,
+    tags: List<String>,
+    onDone: (Boolean) -> Unit = {}
+  ) {
+    val fbUser = FirebaseAuth.getInstance().currentUser
+    if (fbUser == null) {
+      showMessage("Please sign in with Google to save cloud study notes.")
+      onDone(false)
+      return
+    }
+    val cleanTitle = title.trim()
+    val cleanContent = content.trim()
+    if (cleanTitle.isBlank() || cleanContent.isBlank()) {
+      showMessage("Please enter both a note title and content.")
+      onDone(false)
+      return
+    }
+    viewModelScope.launch {
+      _isSavingPersonalNote.value = true
+      try {
+        val existing = noteId?.let { id -> _personalStudyNotes.value.find { it.id == id } }
+        val target = FirestoreStudyNote(
+          id = noteId.orEmpty(),
+          userId = fbUser.uid,
+          courseId = courseId.trim().ifBlank { "GENERAL" },
+          title = cleanTitle,
+          content = cleanContent,
+          tags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(20),
+          createdAt = existing?.createdAt
+        )
+        val result: Result<Any> = if (noteId.isNullOrBlank()) {
+          firestoreRepository.createStudyNote(target)
+        } else {
+          firestoreRepository.updateStudyNote(target)
+        }
+        result.onSuccess {
+          showMessage(if (noteId.isNullOrBlank()) "Study note saved to cloud." else "Study note updated.")
+          onDone(true)
+        }.onFailure { err ->
+          showMessage("Failed to save note: ${err.localizedMessage ?: err.message ?: "Unknown error"}")
+          onDone(false)
+        }
+      } finally {
+        _isSavingPersonalNote.value = false
+      }
+    }
+  }
+
+  fun deletePersonalStudyNote(noteId: String) {
+    if (FirebaseAuth.getInstance().currentUser == null) {
+      showMessage("Please sign in to manage cloud study notes.")
+      return
+    }
+    viewModelScope.launch {
+      firestoreRepository.deleteStudyNote(noteId).onSuccess {
+        showMessage("Personal note deleted.")
+      }.onFailure { err ->
+        showMessage("Failed to delete note: ${err.localizedMessage ?: err.message ?: "Unknown error"}")
+      }
+    }
+  }
+
+  // --- Smart Flashcards AI Deck Generator (v2.0) ---
+
+  fun clearAiFlashcardsError() {
+    _aiFlashcardsError.value = null
+  }
+
+  fun generateAiFlashcards(course: CourseEntity, focusTopic: String) {
+    if (currentUser.value == null) {
+      _aiFlashcardsError.value = "Please sign in to generate AI flashcard decks."
+      return
+    }
+    if (!isOnline.value) {
+      _aiFlashcardsError.value = "Internet connection required to generate AI flashcards. Offline decks remain available!"
+      return
+    }
+    aiFlashcardsJob?.cancel()
+    aiFlashcardsJob = viewModelScope.launch {
+      _isGeneratingFlashcards.value = true
+      _aiFlashcardsError.value = null
+      try {
+        val courseNotesSummary = allPublishedNotes.value
+          .filter { it.courseId == course.id }
+          .sortedBy { it.chapterNumber }
+          .take(5)
+          .joinToString("\n") { n ->
+            "Ch.${n.chapterNumber} ${n.title}: ${n.summary.take(150)} | Formulas: ${n.keyFormulas.take(120)}"
+          }
+        val generated = GeminiTutorService.generateAiFlashcards(
+          courseId = course.id,
+          courseCode = course.code,
+          courseTitle = course.title,
+          focusTopic = focusTopic,
+          referenceNotesSummary = courseNotesSummary,
+          cardCount = 6
+        )
+        _aiFlashcards.value = generated + _aiFlashcards.value.filterNot { it.courseId == course.id && it.isAiGenerated }
+        showMessage("Generated ${generated.size} AI flashcards for ${course.code}.")
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+          ?: "Could not generate AI flashcards right now. Please try again."
+        _aiFlashcardsError.value = msg
+      } finally {
+        _isGeneratingFlashcards.value = false
       }
     }
   }
