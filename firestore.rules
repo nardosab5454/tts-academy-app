@@ -248,39 +248,57 @@ service cloud.firestore {
 
     function isValidQuizAttempt(d, attemptId, userId) {
       return d.keys().hasAll(['id', 'userId', 'courseId', 'score', 'totalQuestions', 'percentage', 'completedAt']) &&
-        d.keys().hasOnly(['id', 'userId', 'courseId', 'topicId', 'score', 'totalQuestions', 'percentage', 'completedAt']) &&
+        d.keys().hasOnly([
+          'id', 'userId', 'courseId', 'courseTitle', 'topicId', 'topicTitle',
+          'examId', 'isExamMode', 'score', 'incorrectCount', 'totalQuestions',
+          'percentage', 'timeSpentSeconds', 'answersJson', 'completedAt'
+        ]) &&
         d.id == attemptId &&
         d.userId == userId &&
         d.courseId is string && isValidId(d.courseId) &&
+        (!('courseTitle' in d) || d.courseTitle == null || (d.courseTitle is string && d.courseTitle.size() <= 200)) &&
         (!('topicId' in d) || d.topicId == null || (d.topicId is string && d.topicId.size() <= 128)) &&
+        (!('topicTitle' in d) || d.topicTitle == null || (d.topicTitle is string && d.topicTitle.size() <= 200)) &&
+        (!('examId' in d) || d.examId == null || (d.examId is string && d.examId.size() <= 128)) &&
+        (!('isExamMode' in d) || d.isExamMode == null || d.isExamMode is bool) &&
         d.score is int && d.score >= 0 &&
+        (!('incorrectCount' in d) || d.incorrectCount == null || (d.incorrectCount is int && d.incorrectCount >= 0 && d.incorrectCount <= 500)) &&
         d.totalQuestions is int && d.totalQuestions > 0 && d.totalQuestions <= 500 &&
         d.score <= d.totalQuestions &&
         d.percentage is int && d.percentage >= 0 && d.percentage <= 100 &&
+        (!('timeSpentSeconds' in d) || d.timeSpentSeconds == null || (d.timeSpentSeconds is int && d.timeSpentSeconds >= 0 && d.timeSpentSeconds <= 86400)) &&
+        (!('answersJson' in d) || d.answersJson == null || (d.answersJson is string && d.answersJson.size() <= 50000)) &&
         d.completedAt is timestamp;
     }
 
     function isValidBookmark(d, bookmarkId, userId) {
       return d.keys().hasAll(['id', 'userId', 'questionId', 'courseId', 'savedAt']) &&
-        d.keys().hasOnly(['id', 'userId', 'questionId', 'courseId', 'topicId', 'savedAt']) &&
+        d.keys().hasOnly([
+          'id', 'userId', 'itemType', 'questionId', 'courseId',
+          'courseTitle', 'topicId', 'title', 'savedAt'
+        ]) &&
         d.id == bookmarkId &&
         d.userId == userId &&
+        (!('itemType' in d) || d.itemType == null || (d.itemType is string && d.itemType in ['QUESTION', 'NOTE'])) &&
         d.questionId is string && isValidId(d.questionId) &&
         d.courseId is string && isValidId(d.courseId) &&
+        (!('courseTitle' in d) || d.courseTitle == null || (d.courseTitle is string && d.courseTitle.size() <= 200)) &&
         (!('topicId' in d) || d.topicId == null || (d.topicId is string && d.topicId.size() <= 128)) &&
+        (!('title' in d) || d.title == null || (d.title is string && d.title.size() <= 300)) &&
         d.savedAt is timestamp;
     }
 
     function isValidUserStudyNote(d, noteId, userId) {
       return d.keys().hasAll(['id', 'userId', 'courseId', 'title', 'content', 'createdAt']) &&
-        d.keys().hasOnly(['id', 'userId', 'courseId', 'title', 'content', 'tags', 'createdAt']) &&
+        d.keys().hasOnly(['id', 'userId', 'courseId', 'title', 'content', 'tags', 'createdAt', 'updatedAt']) &&
         d.id == noteId &&
         d.userId == userId &&
         d.courseId is string && isValidId(d.courseId) &&
         d.title is string && d.title.trim().size() > 0 && d.title.size() <= 200 &&
         d.content is string && d.content.trim().size() > 0 && d.content.size() <= 20000 &&
         (!('tags' in d) || d.tags == null || (d.tags is list && d.tags.size() <= 20)) &&
-        d.createdAt is timestamp;
+        d.createdAt is timestamp &&
+        (!('updatedAt' in d) || d.updatedAt == null || (d.updatedAt is timestamp && d.updatedAt <= request.time));
     }
 
     function isValidAnnouncement(d, docId) {

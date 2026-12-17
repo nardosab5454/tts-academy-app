@@ -565,6 +565,63 @@ class ExampleRobolectricTest {
     assertEquals("Academic Warning", com.example.ui.screens.EthiopianGpaScale.standingLabel(1.8))
     assertEquals("Academic Probation Risk", com.example.ui.screens.EthiopianGpaScale.standingLabel(1.2))
   }
+
+  @Test
+  fun `verify getOfflineCacheStats reports real bookmark count and TtsRepository normalizes IDs consistently`() = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.AppDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    val repo = com.example.data.repository.TtsRepository(db)
+
+    // 1. Bookmark count starts at 0, increments when added, decrements when toggled off or deleted
+    assertEquals(0, repo.getOfflineCacheStats("stu_bm_1").cachedBookmarksCount)
+
+    val added1 = repo.toggleBookmark("stu_bm_1", "NOTE", "NOTE_1", "MATH_101", "Calculus I", "Limits")
+    assertTrue("First toggle should bookmark item", added1)
+    assertEquals(1, repo.getOfflineCacheStats("stu_bm_1").cachedBookmarksCount)
+
+    val added2 = repo.toggleBookmark("stu_bm_1", "QUESTION", "Q_1", "MATH_101", "Calculus I", "Derivative")
+    assertTrue("Second toggle should bookmark item", added2)
+    assertEquals(2, repo.getOfflineCacheStats("stu_bm_1").cachedBookmarksCount)
+
+    val removed1 = repo.toggleBookmark("stu_bm_1", "NOTE", "NOTE_1", "MATH_101", "Calculus I", "Limits")
+    org.junit.Assert.assertFalse("Toggling existing bookmark should remove it", removed1)
+    assertEquals(1, repo.getOfflineCacheStats("stu_bm_1").cachedBookmarksCount)
+
+    // 2. Slash/whitespace IDs are normalized identically to FirestoreRepository.normalizeDocId
+    val rawCourse = com.example.data.local.model.CourseEntity(
+      id = " MATH / 101 ",
+      code = "MATH 101",
+      title = "Normalized Calculus",
+      description = "Normalized ID test",
+      category = "STEM",
+      iconName = "calculate"
+    )
+    repo.saveCourse(rawCourse)
+    val expectedCourseId = com.example.data.firestore.FirestoreRepository.normalizeDocId(" MATH / 101 ", "C")
+    assertEquals("MATH _ 101", expectedCourseId)
+    val loadedCourse = repo.getCourseById(expectedCourseId)
+    assertNotNull("Saved course must be stored under normalized ID", loadedCourse)
+
+    val rawNote = com.example.data.local.model.NoteEntity(
+      id = " NOTE / 1 ",
+      courseId = " MATH / 101 ",
+      topicId = " T / 1 ",
+      title = "Normalized Note",
+      summary = "Summary",
+      contentMarkdown = "Markdown"
+    )
+    repo.saveNote(rawNote)
+    val expectedNoteId = com.example.data.firestore.FirestoreRepository.normalizeDocId(" NOTE / 1 ", "NOTE")
+    assertNotNull("Saved note must be stored under normalized ID", repo.getNoteById(expectedNoteId))
+    assertEquals(1, repo.getCourseById(expectedCourseId)?.totalNotes)
+
+    // Delete via raw unnormalized ID cleanly removes normalized rows too
+    repo.deleteCourse(" MATH / 101 ")
+    org.junit.Assert.assertNull(repo.getCourseById(expectedCourseId))
+    org.junit.Assert.assertNull(repo.getNoteById(expectedNoteId))
+
+    db.close()
+  }
 }
-
-

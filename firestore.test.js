@@ -1609,4 +1609,113 @@ test("Hardened access codes, canonical lowercase invites, and non-whitespace fie
   );
 });
 
+test("Extended quiz_attempts, typed bookmarks, and user study notes with updatedAt succeed while tampering fails", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@ttsacademy.edu",
+    email_verified: true,
+  }).firestore();
+  const createdAt = new Date(Date.now() - 10_000);
+  const updatedAt = new Date();
+
+  // Rich quiz attempt fields succeed
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("quiz_attempts").doc("att_rich_1").set({
+      id: "att_rich_1",
+      userId: ALICE_UID,
+      courseId: "MATH_101",
+      courseTitle: "Calculus I",
+      topicId: "T_1",
+      topicTitle: "Limits",
+      examId: "",
+      isExamMode: true,
+      score: 9,
+      incorrectCount: 1,
+      totalQuestions: 10,
+      percentage: 90,
+      timeSpentSeconds: 185,
+      answersJson: "q1|A|A|true",
+      completedAt: updatedAt,
+    })
+  );
+
+  // Unknown field in quiz_attempts fails
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("quiz_attempts").doc("att_bad_1").set({
+      id: "att_bad_1",
+      userId: ALICE_UID,
+      courseId: "MATH_101",
+      score: 5,
+      totalQuestions: 5,
+      percentage: 100,
+      hackField: true,
+      completedAt: updatedAt,
+    })
+  );
+
+  // Rich typed bookmark succeeds for NOTE and QUESTION; invalid itemType fails
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("bookmarks").doc("bm_note_1").set({
+      id: "bm_note_1",
+      userId: ALICE_UID,
+      itemType: "NOTE",
+      questionId: "NOTE_1",
+      courseId: "MATH_101",
+      courseTitle: "Calculus I",
+      topicId: "T_1",
+      title: "Limits Lecture Note",
+      savedAt: updatedAt,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("bookmarks").doc("bm_bad_type").set({
+      id: "bm_bad_type",
+      userId: ALICE_UID,
+      itemType: "VIDEO",
+      questionId: "VID_1",
+      courseId: "MATH_101",
+      savedAt: updatedAt,
+    })
+  );
+
+  // User study note create and update with updatedAt succeed; mutating createdAt fails
+  const noteRef = aliceDb.collection("users").doc(ALICE_UID).collection("notes").doc("note_rich_1");
+  await assertSucceeds(
+    noteRef.set({
+      id: "note_rich_1",
+      userId: ALICE_UID,
+      courseId: "MATH_101",
+      title: "Derivative Rules",
+      content: "Chain and product rule notes",
+      tags: ["calculus"],
+      createdAt,
+      updatedAt: createdAt,
+    })
+  );
+  await assertSucceeds(
+    noteRef.set({
+      id: "note_rich_1",
+      userId: ALICE_UID,
+      courseId: "MATH_101",
+      title: "Derivative Rules v2",
+      content: "Updated chain and quotient rule notes",
+      tags: ["calculus", "derivatives"],
+      createdAt,
+      updatedAt,
+    })
+  );
+  await assertFails(
+    noteRef.set({
+      id: "note_rich_1",
+      userId: ALICE_UID,
+      courseId: "MATH_101",
+      title: "Tampered CreatedAt",
+      content: "Should fail",
+      tags: ["calculus"],
+      createdAt: updatedAt,
+      updatedAt,
+    })
+  );
+});
+
+
 

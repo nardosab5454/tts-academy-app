@@ -128,6 +128,9 @@ interface TopicDao {
   @Query("SELECT * FROM topics WHERE id = :topicId LIMIT 1")
   suspend fun getTopicById(topicId: String): TopicEntity?
 
+  @Query("DELETE FROM topics")
+  suspend fun deleteAllTopics()
+
   @Update
   suspend fun updateTopic(topic: TopicEntity)
 }
@@ -178,6 +181,9 @@ interface QuestionDao {
 
   @Query("DELETE FROM questions WHERE courseId NOT IN (:validCourseIds)")
   suspend fun deleteQuestionsForCoursesNotIn(validCourseIds: List<String>)
+
+  @Query("DELETE FROM questions")
+  suspend fun deleteAllQuestions()
 
   @Query("SELECT COUNT(*) FROM questions")
   suspend fun getCount(): Int
@@ -230,6 +236,9 @@ interface NoteDao {
   @Query("DELETE FROM notes WHERE courseId NOT IN (:validCourseIds)")
   suspend fun deleteNotesForCoursesNotIn(validCourseIds: List<String>)
 
+  @Query("DELETE FROM notes")
+  suspend fun deleteAllNotes()
+
   @Query("SELECT COUNT(*) FROM notes")
   suspend fun getCount(): Int
 
@@ -278,6 +287,9 @@ interface PastExamDao {
   @Query("DELETE FROM past_exams WHERE courseId NOT IN (:validCourseIds)")
   suspend fun deletePastExamsForCoursesNotIn(validCourseIds: List<String>)
 
+  @Query("DELETE FROM past_exams")
+  suspend fun deleteAllPastExams()
+
   @Query("SELECT COUNT(*) FROM past_exams")
   suspend fun getCount(): Int
 }
@@ -299,6 +311,15 @@ interface QuizAttemptDao {
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun insertAttempt(attempt: QuizAttemptEntity)
 
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun insertAttempts(attempts: List<QuizAttemptEntity>)
+
+  @Query("DELETE FROM quiz_attempts WHERE userId = :userId AND id NOT IN (:validIds)")
+  suspend fun deleteAttemptsNotInForUser(userId: String, validIds: List<String>)
+
+  @Query("DELETE FROM quiz_attempts WHERE userId = :userId")
+  suspend fun deleteAttemptsForUser(userId: String)
+
   @Query("DELETE FROM quiz_attempts")
   suspend fun deleteAllAttempts()
 }
@@ -308,17 +329,38 @@ interface BookmarkDao {
   @Query("SELECT * FROM bookmarks WHERE userId = :userId ORDER BY timestamp DESC")
   fun getBookmarksForUserFlow(userId: String): Flow<List<BookmarkEntity>>
 
+  @Query("SELECT * FROM bookmarks WHERE userId = :userId ORDER BY timestamp DESC")
+  suspend fun getBookmarksForUser(userId: String): List<BookmarkEntity>
+
+  @Query("SELECT * FROM bookmarks WHERE userId = :userId AND itemId = :itemId LIMIT 1")
+  suspend fun getBookmark(userId: String, itemId: String): BookmarkEntity?
+
+  @Query("SELECT * FROM bookmarks WHERE id = :id LIMIT 1")
+  suspend fun getBookmarkById(id: String): BookmarkEntity?
+
   @Query("SELECT COUNT(*) FROM bookmarks WHERE userId = :userId AND itemId = :itemId")
   suspend fun isBookmarked(userId: String, itemId: String): Int
 
+  @Query("SELECT COUNT(*) FROM bookmarks WHERE userId = :userId")
+  suspend fun getCountForUser(userId: String): Int
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun insertBookmark(bookmark: BookmarkEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun insertBookmarks(bookmarks: List<BookmarkEntity>)
 
   @Query("DELETE FROM bookmarks WHERE userId = :userId AND itemId = :itemId")
   suspend fun deleteBookmark(userId: String, itemId: String)
 
   @Query("DELETE FROM bookmarks WHERE id = :id")
   suspend fun deleteBookmarkById(id: String)
+
+  @Query("DELETE FROM bookmarks WHERE userId = :userId AND id NOT IN (:validIds)")
+  suspend fun deleteBookmarksNotInForUser(userId: String, validIds: List<String>)
+
+  @Query("DELETE FROM bookmarks WHERE userId = :userId")
+  suspend fun deleteBookmarksForUser(userId: String)
 
   @Query("DELETE FROM bookmarks")
   suspend fun deleteAllBookmarks()

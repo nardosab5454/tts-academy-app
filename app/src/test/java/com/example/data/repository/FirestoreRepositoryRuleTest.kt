@@ -398,7 +398,7 @@ class FirestoreRepositoryRuleTest : FirestoreEmulatorTestBase() {
   }
 
   @Test
-  fun recordQuizAttempt_authenticatedOwner_savesAttempt(): Unit = runBlocking {
+  fun recordQuizAttempt_authenticatedOwner_savesAndFetchesRichAttempt(): Unit = runBlocking {
     val uid = signInVerifiedTestUser(ALICE_EMAIL)
     val repository = FirestoreRepository(firestore)
     val attemptId = "att_${UUID.randomUUID().toString().replace("-", "")}"
@@ -407,25 +407,80 @@ class FirestoreRepositoryRuleTest : FirestoreEmulatorTestBase() {
       id = attemptId,
       userId = uid,
       courseId = "math101",
+      courseTitle = "Calculus I",
       topicId = "derivatives",
+      topicTitle = "Derivatives",
+      examId = "",
+      isExamMode = true,
       score = 9L,
+      incorrectCount = 1L,
       totalQuestions = 10L,
-      percentage = 90L
+      percentage = 90L,
+      timeSpentSeconds = 142L,
+      answersJson = "q1|A|A|true"
     )
 
     val result = withTimeout(DEFAULT_TIMEOUT_MS) {
       repository.recordQuizAttempt(attempt)
     }
-    assertTrue(result.isSuccess)
+    assertTrue("recordQuizAttempt failed: ${result.exceptionOrNull()?.message}", result.isSuccess)
     assertEquals(attemptId, result.getOrThrow())
+
+    val fetched = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.fetchLatestUserQuizAttempts(uid)
+    }
+    assertTrue(fetched.isSuccess)
+    val saved = fetched.getOrThrow().firstOrNull { it.id == attemptId }
+    assertNotNull("Saved attempt should be returned from Firestore", saved)
+    assertEquals("Calculus I", saved?.courseTitle)
+    assertEquals("Derivatives", saved?.topicTitle)
+    assertEquals(true, saved?.isExamMode)
+    assertEquals(142L, saved?.timeSpentSeconds)
   }
 
   @Test
-  fun createStudyNote_authenticatedOwner_savesNote(): Unit = runBlocking {
+  fun bookmarks_addFetchRemove_andStudyNoteUpdate_preserveCreatedAt(): Unit = runBlocking {
     val uid = signInVerifiedTestUser(ALICE_EMAIL)
     val repository = FirestoreRepository(firestore)
-    val noteId = "note_${UUID.randomUUID().toString().replace("-", "")}"
 
+    // 1. User profile creation & department preference update
+    assertTrue(
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        repository.getOrCreateUserProfile(uid, ALICE_EMAIL, "Alice Freshman")
+      }.isSuccess
+    )
+    val prefRes = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.updateUserProfilePreferences(uid, "Software Engineering")
+    }
+    assertTrue("updateUserProfilePreferences failed: ${prefRes.exceptionOrNull()?.message}", prefRes.isSuccess)
+
+    // 2. Bookmarks add -> fetch -> remove
+    val bmId = "bm_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+    val bookmark = com.example.data.firestore.model.FirestoreBookmark(
+      id = bmId,
+      userId = uid,
+      itemType = "NOTE",
+      questionId = "NOTE_CALC_1",
+      courseId = "MATH_101",
+      courseTitle = "Calculus I",
+      topicId = "T_1",
+      title = "Limits & Continuity"
+    )
+    val addBmRes = withTimeout(DEFAULT_TIMEOUT_MS) { repository.addBookmark(bookmark) }
+    assertTrue("addBookmark failed: ${addBmRes.exceptionOrNull()?.message}", addBmRes.isSuccess)
+
+    val fetchedBms = withTimeout(DEFAULT_TIMEOUT_MS) { repository.fetchLatestUserBookmarks(uid) }
+    assertTrue(fetchedBms.isSuccess)
+    val savedBm = fetchedBms.getOrThrow().firstOrNull { it.id == bmId }
+    assertNotNull(savedBm)
+    assertEquals("NOTE", savedBm?.itemType)
+    assertEquals("Limits & Continuity", savedBm?.title)
+
+    val removeBmRes = withTimeout(DEFAULT_TIMEOUT_MS) { repository.removeBookmark(bmId) }
+    assertTrue(removeBmRes.isSuccess)
+
+    // 3. Personal study note create -> update preserves createdAt and sets updatedAt
+    val noteId = "note_${UUID.randomUUID().toString().replace("-", "")}"
     val note = FirestoreStudyNote(
       id = noteId,
       userId = uid,
@@ -434,12 +489,43 @@ class FirestoreRepositoryRuleTest : FirestoreEmulatorTestBase() {
       content = "v = u + at, s = ut + 0.5at^2",
       tags = listOf("physics", "motion")
     )
+    val createRes = withTimeout(DEFAULT_TIMEOUT_MS) { repository.createStudyNote(note) }
+    assertTrue(createRes.isSuccess)
+    assertEquals(noteId, createRes.getOrThrow())
 
-    val result = withTimeout(DEFAULT_TIMEOUT_MS) {
-      repository.createStudyNote(note)
+    val createdSnap = withTimeout(DEFAULT_TIMEOUT_MS) {
+      firestore.collection("users").document(uid).collection("notes").document(noteId).get().await()
     }
-    assertTrue(result.isSuccess)
-    assertEquals(noteId, result.getOrThrow())
+    val originalCreatedAt = createdSnap.getTimestamp("createdAt")
+    assertNotNull(originalCreatedAt)
+
+    val updateRes = withTimeout(DEFAULT_TIMEOUT_MS) {
+      repository.updateStudyNote(
+        note.copy(title = "Kinematics Summary v2", content = "Updated formulas", tags = listOf("physics"))
+      )
+    }
+    assertTrue("updateStudyNote failed: ${updateRes.exceptionOrNull()?.message}", updateRes.isSuccess)
+
+    val updatedSnap = withTimeout(DEFAULT_TIMEOUT_MS) {
+      firestore.collection("users").document(uid).collection("notes").document(noteId).get().await()
+    }
+    assertEquals(originalCreatedAt, updatedSnap.getTimestamp("createdAt"))
+    assertNotNull(updatedSnap.getTimestamp("updatedAt"))
+
+    // 4. Unauthenticated student write methods return Result.failure instead of throwing
+    auth.signOut()
+    assertTrue(withTimeout(DEFAULT_TIMEOUT_MS) { repository.createStudyNote(note) }.isFailure)
+    assertTrue(withTimeout(DEFAULT_TIMEOUT_MS) { repository.updateStudyNote(note) }.isFailure)
+    assertTrue(withTimeout(DEFAULT_TIMEOUT_MS) { repository.deleteStudyNote(noteId) }.isFailure)
+    assertTrue(withTimeout(DEFAULT_TIMEOUT_MS) { repository.addBookmark(bookmark) }.isFailure)
+    assertTrue(withTimeout(DEFAULT_TIMEOUT_MS) { repository.removeBookmark(bmId) }.isFailure)
+    assertTrue(
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        repository.recordQuizAttempt(
+          FirestoreQuizAttempt(id = "att_unauth", courseId = "MATH_101", score = 1, totalQuestions = 1, percentage = 100)
+        )
+      }.isFailure
+    )
   }
 
   @Test

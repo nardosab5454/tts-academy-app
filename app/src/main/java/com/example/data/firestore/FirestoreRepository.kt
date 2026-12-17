@@ -147,6 +147,15 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       val clean = email?.trim()?.lowercase() ?: return false
       return clean == "spikenarrd@gmail.com" || clean == "abebewottee@gmail.com"
     }
+
+    fun normalizeDocId(rawId: String, fallbackPrefix: String): String {
+      val cleaned = rawId.trim().replace("/", "_").replace("\\", "_").take(128).trim()
+      return if (cleaned.isNotBlank()) {
+        cleaned
+      } else {
+        "${fallbackPrefix}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+      }
+    }
   }
 
   private fun isAdminRole(role: String?): Boolean {
@@ -166,15 +175,6 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     val roleClaim = (claims["role"] as? String)?.trim()?.lowercase()
     val adminFlag = claims["admin"] as? Boolean
     return roleClaim == "admin" || roleClaim == "super_admin" || adminFlag == true
-  }
-
-  private fun normalizeDocId(rawId: String, fallbackPrefix: String): String {
-    val cleaned = rawId.trim().replace("/", "_").replace("\\", "_").take(128).trim()
-    return if (cleaned.isNotBlank()) {
-      cleaned
-    } else {
-      "${fallbackPrefix}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-    }
   }
 
   private suspend fun isCurrentUserEmailVerified(fbUser: com.google.firebase.auth.FirebaseUser?): Boolean {
@@ -822,7 +822,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       val tokenVerified = tokenClaims["email_verified"] as? Boolean
       val isEmailVerified = tokenVerified == true || isCurrentUserEmailVerified(currentFbUser)
       val isVerifiedBootstrapped = isBootstrappedAdminEmail(cleanEmail) && (currentFbUser == null || isEmailVerified)
-      val isInvited = if (!isVerifiedBootstrapped && !hasClaimAdmin) isEmailInvitedAdmin(cleanEmail) else false
+      val isInvited = if (!isVerifiedBootstrapped && !hasClaimAdmin && isEmailVerified) isEmailInvitedAdmin(cleanEmail) else false
       val shouldBeAdmin = hasClaimAdmin || isVerifiedBootstrapped || isInvited || isAdminRole(role)
 
       if (snapshot.exists()) {
@@ -970,6 +970,46 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         val payload = hashMapOf<String, Any>(
           "questionsAnsweredCount" to FieldValue.increment(questionsDelta.toLong()),
           "correctAnswersCount" to FieldValue.increment(correctDelta.toLong()),
+          "updatedAt" to FieldValue.serverTimestamp()
+        )
+        docRef.update(payload).await()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.failure(formatCloudError(e, OperationType.UPDATE, docRef.path))
+    }
+  }
+
+  suspend fun updateUserProfilePreferences(userId: String, department: String): Result<Unit> = withContext(Dispatchers.IO) {
+    val uid = normalizeDocId(userId, "user")
+    val docRef = db.collection("users").document(uid)
+    val cleanDept = department.trim().ifBlank { "General Freshman Studies" }.take(150)
+    try {
+      var snapshot = docRef.get(Source.SERVER).await()
+      if (!snapshot.exists()) {
+        val email = auth.currentUser?.email ?: "student@ttsacademy.edu"
+        val name = auth.currentUser?.displayName ?: "TTS Student"
+        getOrCreateUserProfile(uid, email, name, department = cleanDept).getOrThrow()
+        snapshot = docRef.get(Source.SERVER).await()
+      }
+      val existingCreatedAt = snapshot.get("createdAt") as? Timestamp
+      val hasLegacyUnknownFields = snapshot.data?.keys?.any { it !in ALLOWED_USER_PROFILE_KEYS } == true
+      if (existingCreatedAt == null || hasLegacyUnknownFields) {
+        val cleanPayload = buildCleanUserPayload(
+          snapshot = snapshot,
+          uid = uid,
+          fallbackEmail = auth.currentUser?.email ?: "student@ttsacademy.edu",
+          fallbackName = auth.currentUser?.displayName ?: "TTS Student",
+          role = snapshot.getString("role") ?: "STUDENT",
+          isPremium = snapshot.getBoolean("isPremium") ?: false,
+          overrideDepartment = cleanDept
+        )
+        docRef.set(cleanPayload).await()
+      } else {
+        val payload = hashMapOf<String, Any>(
+          "department" to cleanDept,
           "updatedAt" to FieldValue.serverTimestamp()
         )
         docRef.update(payload).await()
@@ -1641,7 +1681,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
         if (isRedeemed) {
           throw IllegalStateException("This 6-digit access code has already been redeemed for single-use access.")
         }
-        val expiresAt = snapshot.getTimestamp("expiresAt")?.toDate()?.time
+        val expiresAt = snapshot.safeTimestamp("expiresAt")?.toDate()?.time
         if (expiresAt != null && System.currentTimeMillis() > expiresAt) {
           throw IllegalStateException("This 6-digit access code has expired. Please request a new code from your administrator.")
         }
@@ -1701,18 +1741,31 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   // --- Student Quiz Attempts & Bookmarks ---
 
   suspend fun recordQuizAttempt(attempt: FirestoreQuizAttempt): Result<String> = withContext(Dispatchers.IO) {
-    val uid = requireUserId()
-    val attemptId = attempt.id.ifBlank { "attempt_${UUID.randomUUID().toString().replace("-", "")}" }
-    val docRef = db.collection("users").document(uid).collection("quiz_attempts").document(attemptId)
+    val pathHint = "users/<uid>/quiz_attempts"
     try {
-      val payload = hashMapOf(
+      val uid = requireUserId()
+      val attemptId = normalizeDocId(attempt.id, "attempt")
+      val cleanCourseId = normalizeDocId(attempt.courseId.ifBlank { "GENERAL" }, "C")
+      val totalQ = attempt.totalQuestions.coerceIn(1L, 500L)
+      val cleanScore = attempt.score.coerceIn(0L, totalQ)
+      val cleanIncorrect = attempt.incorrectCount.coerceIn(0L, totalQ)
+      val cleanPercentage = attempt.percentage.coerceIn(0L, 100L)
+      val docRef = db.collection("users").document(uid).collection("quiz_attempts").document(attemptId)
+      val payload = hashMapOf<String, Any>(
         "id" to attemptId,
         "userId" to uid,
-        "courseId" to attempt.courseId,
-        "topicId" to attempt.topicId,
-        "score" to attempt.score,
-        "totalQuestions" to attempt.totalQuestions,
-        "percentage" to attempt.percentage,
+        "courseId" to cleanCourseId,
+        "courseTitle" to attempt.courseTitle.trim().take(200),
+        "topicId" to attempt.topicId.trim().take(128),
+        "topicTitle" to attempt.topicTitle.trim().take(200),
+        "examId" to attempt.examId.trim().take(128),
+        "isExamMode" to attempt.isExamMode,
+        "score" to cleanScore,
+        "incorrectCount" to cleanIncorrect,
+        "totalQuestions" to totalQ,
+        "percentage" to cleanPercentage,
+        "timeSpentSeconds" to attempt.timeSpentSeconds.coerceIn(0L, 86_400L),
+        "answersJson" to attempt.answersJson.take(50_000),
         "completedAt" to FieldValue.serverTimestamp()
       )
       docRef.set(payload).await()
@@ -1720,13 +1773,32 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.CREATE, docRef.path)
-      Result.failure(e)
+      Result.failure(formatCloudError(e, OperationType.CREATE, pathHint))
+    }
+  }
+
+  suspend fun fetchLatestUserQuizAttempts(userId: String): Result<List<FirestoreQuizAttempt>> = withContext(Dispatchers.IO) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) return@withContext Result.success(emptyList())
+    val colRef = db.collection("users").document(cleanUid).collection("quiz_attempts")
+    try {
+      val snap = fetchCollectionServerFirst(colRef)
+      Result.success(snap.documents.map { it.toFirestoreQuizAttempt() })
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.failure(formatCloudError(e, OperationType.LIST, colRef.path))
     }
   }
 
   fun observeUserQuizAttempts(userId: String): Flow<List<FirestoreQuizAttempt>> = callbackFlow {
-    val colRef = db.collection("users").document(userId).collection("quiz_attempts")
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      trySend(emptyList())
+      close()
+      return@callbackFlow
+    }
+    val colRef = db.collection("users").document(cleanUid).collection("quiz_attempts")
     val listener = colRef.addSnapshotListener { snapshot, error ->
       if (error != null) {
         Log.w("FirestoreRepo", "Transient error observing quiz attempts: ${error.message}")
@@ -1753,17 +1825,19 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       title = getString("title").orEmpty(),
       content = getString("content").orEmpty(),
       tags = cleanTags,
-      createdAt = getTimestamp("createdAt")
+      createdAt = safeTimestamp("createdAt"),
+      updatedAt = safeTimestamp("updatedAt")
     )
   }
 
   fun observeUserStudyNotes(userId: String): Flow<List<FirestoreStudyNote>> = callbackFlow {
-    if (userId.isBlank()) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
       trySend(emptyList())
       close()
       return@callbackFlow
     }
-    val colRef = db.collection("users").document(userId).collection("notes")
+    val colRef = db.collection("users").document(cleanUid).collection("notes")
     val listener = colRef.addSnapshotListener { snapshot, error ->
       if (error != null) {
         Log.w("FirestoreRepo", "Transient error observing personal study notes: ${error.message}")
@@ -1773,7 +1847,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
       if (snapshot != null) {
         val notes = snapshot.documents
           .map { it.toFirestoreStudyNote() }
-          .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+          .sortedByDescending { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
         trySend(notes)
       }
     }
@@ -1781,98 +1855,108 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun createStudyNote(note: FirestoreStudyNote): Result<String> = withContext(Dispatchers.IO) {
-    val uid = requireUserId()
     val cleanTitle = note.title.trim().take(200)
     val cleanContent = note.content.trim().take(20_000)
-    val cleanCourseId = note.courseId.trim().ifBlank { "GENERAL" }
+    val cleanCourseId = normalizeDocId(note.courseId.ifBlank { "GENERAL" }, "C")
     if (cleanTitle.isEmpty() || cleanContent.isEmpty()) {
       return@withContext Result.failure(IllegalArgumentException("Note title and content cannot be empty."))
     }
-    val noteId = note.id.trim().ifBlank { "note_${UUID.randomUUID().toString().replace("-", "")}" }
+    val noteId = normalizeDocId(note.id, "note")
     val cleanTags = note.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(20)
-    val docRef = db.collection("users").document(uid).collection("notes").document(noteId)
+    var path = "users/<uid>/notes/$noteId"
     try {
-      val payload = hashMapOf(
+      val uid = requireUserId()
+      val docRef = db.collection("users").document(uid).collection("notes").document(noteId)
+      path = docRef.path
+      val payload = hashMapOf<String, Any>(
         "id" to noteId,
         "userId" to uid,
         "courseId" to cleanCourseId,
         "title" to cleanTitle,
         "content" to cleanContent,
         "tags" to cleanTags,
-        "createdAt" to FieldValue.serverTimestamp()
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp()
       )
       docRef.set(payload).await()
       Result.success(noteId)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.CREATE, docRef.path)
-      Result.failure(e)
+      Result.failure(formatCloudError(e, OperationType.CREATE, path))
     }
   }
 
   suspend fun updateStudyNote(note: FirestoreStudyNote): Result<Unit> = withContext(Dispatchers.IO) {
-    val uid = requireUserId()
-    val noteId = note.id.trim()
+    val noteId = normalizeDocId(note.id, "")
     val cleanTitle = note.title.trim().take(200)
     val cleanContent = note.content.trim().take(20_000)
-    val cleanCourseId = note.courseId.trim().ifBlank { "GENERAL" }
-    if (noteId.isEmpty() || cleanTitle.isEmpty() || cleanContent.isEmpty()) {
+    val cleanCourseId = normalizeDocId(note.courseId.ifBlank { "GENERAL" }, "C")
+    if (note.id.isBlank() || noteId.isEmpty() || cleanTitle.isEmpty() || cleanContent.isEmpty()) {
       return@withContext Result.failure(IllegalArgumentException("Valid note ID, title, and content are required."))
     }
     val cleanTags = note.tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(20)
-    val docRef = db.collection("users").document(uid).collection("notes").document(noteId)
+    var path = "users/<uid>/notes/$noteId"
     try {
-      val existingCreatedAt = note.createdAt
-        ?: docRef.get().await().getTimestamp("createdAt")
-        ?: Timestamp.now()
-      val payload = hashMapOf(
+      val uid = requireUserId()
+      val docRef = db.collection("users").document(uid).collection("notes").document(noteId)
+      path = docRef.path
+      val payload = hashMapOf<String, Any>(
         "id" to noteId,
         "userId" to uid,
         "courseId" to cleanCourseId,
         "title" to cleanTitle,
         "content" to cleanContent,
-        "tags" to cleanTags,
-        "createdAt" to existingCreatedAt
+        "tags" to cleanTags
       )
+      prepareTimestamps(docRef, payload, isNewDocument = false)
       docRef.set(payload).await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.UPDATE, docRef.path)
-      Result.failure(e)
+      Result.failure(formatCloudError(e, OperationType.UPDATE, path))
     }
   }
 
   suspend fun deleteStudyNote(noteId: String): Result<Unit> = withContext(Dispatchers.IO) {
-    val uid = requireUserId()
-    val cleanId = noteId.trim()
-    if (cleanId.isEmpty()) {
+    val cleanId = normalizeDocId(noteId, "")
+    if (noteId.isBlank() || cleanId.isEmpty()) {
       return@withContext Result.failure(IllegalArgumentException("Note ID is required."))
     }
-    val docRef = db.collection("users").document(uid).collection("notes").document(cleanId)
+    var path = "users/<uid>/notes/$cleanId"
     try {
+      val uid = requireUserId()
+      val docRef = db.collection("users").document(uid).collection("notes").document(cleanId)
+      path = docRef.path
       docRef.delete().await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.DELETE, docRef.path)
-      Result.failure(e)
+      Result.failure(formatCloudError(e, OperationType.DELETE, path))
     }
   }
 
   suspend fun addBookmark(bookmark: FirestoreBookmark): Result<Unit> = withContext(Dispatchers.IO) {
-    val uid = requireUserId()
-    val docRef = db.collection("users").document(uid).collection("bookmarks").document(bookmark.id)
+    val bookmarkId = normalizeDocId(bookmark.id, "bm")
+    val itemId = normalizeDocId(bookmark.questionId.ifBlank { "item" }, "item")
+    val cleanCourseId = normalizeDocId(bookmark.courseId.ifBlank { "GENERAL" }, "C")
+    val cleanType = if (bookmark.itemType.equals("NOTE", ignoreCase = true)) "NOTE" else "QUESTION"
+    var path = "users/<uid>/bookmarks/$bookmarkId"
     try {
-      val payload = hashMapOf(
-        "id" to bookmark.id,
+      val uid = requireUserId()
+      val docRef = db.collection("users").document(uid).collection("bookmarks").document(bookmarkId)
+      path = docRef.path
+      val payload = hashMapOf<String, Any>(
+        "id" to bookmarkId,
         "userId" to uid,
-        "questionId" to bookmark.questionId,
-        "courseId" to bookmark.courseId,
-        "topicId" to bookmark.topicId,
+        "itemType" to cleanType,
+        "questionId" to itemId,
+        "courseId" to cleanCourseId,
+        "courseTitle" to bookmark.courseTitle.trim().take(200),
+        "topicId" to bookmark.topicId.trim().take(128),
+        "title" to bookmark.title.trim().take(300),
         "savedAt" to FieldValue.serverTimestamp()
       )
       docRef.set(payload).await()
@@ -1880,23 +1964,62 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.CREATE, docRef.path)
-      Result.failure(e)
+      Result.failure(formatCloudError(e, OperationType.CREATE, path))
     }
   }
 
   suspend fun removeBookmark(bookmarkId: String): Result<Unit> = withContext(Dispatchers.IO) {
-    val uid = requireUserId()
-    val docRef = db.collection("users").document(uid).collection("bookmarks").document(bookmarkId)
+    val cleanId = bookmarkId.trim()
+    if (cleanId.isBlank()) {
+      return@withContext Result.failure(IllegalArgumentException("Bookmark ID is required."))
+    }
+    var path = "users/<uid>/bookmarks/$cleanId"
     try {
+      val uid = requireUserId()
+      val docRef = db.collection("users").document(uid).collection("bookmarks").document(cleanId)
+      path = docRef.path
       docRef.delete().await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.DELETE, docRef.path)
-      Result.failure(e)
+      Result.failure(formatCloudError(e, OperationType.DELETE, path))
     }
+  }
+
+  suspend fun fetchLatestUserBookmarks(userId: String): Result<List<FirestoreBookmark>> = withContext(Dispatchers.IO) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) return@withContext Result.success(emptyList())
+    val colRef = db.collection("users").document(cleanUid).collection("bookmarks")
+    try {
+      val snap = fetchCollectionServerFirst(colRef)
+      Result.success(snap.documents.map { it.toFirestoreBookmark() })
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.failure(formatCloudError(e, OperationType.LIST, colRef.path))
+    }
+  }
+
+  fun observeUserBookmarks(userId: String): Flow<List<FirestoreBookmark>> = callbackFlow {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      trySend(emptyList())
+      close()
+      return@callbackFlow
+    }
+    val colRef = db.collection("users").document(cleanUid).collection("bookmarks")
+    val listener = colRef.addSnapshotListener { snapshot, error ->
+      if (error != null) {
+        Log.w("FirestoreRepo", "Transient error observing bookmarks: ${error.message}")
+        close(error)
+        return@addSnapshotListener
+      }
+      if (snapshot != null) {
+        trySend(snapshot.documents.map { it.toFirestoreBookmark() })
+      }
+    }
+    awaitClose { listener.remove() }
   }
 
   suspend fun fetchLatestCourses(): Result<List<FirestoreCourse>> = withContext(Dispatchers.IO) {
@@ -1984,6 +2107,18 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 }
 
+private fun DocumentSnapshot.safeTimestamp(field: String): Timestamp? {
+  val raw = get(field, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+  return when (raw) {
+    is Timestamp -> raw
+    is Number -> {
+      val millis = raw.toLong()
+      if (millis > 0L) Timestamp(java.util.Date(millis)) else null
+    }
+    else -> null
+  }
+}
+
 private fun DocumentSnapshot.toFirestoreCourse(): FirestoreCourse {
   val data = this.data ?: return FirestoreCourse(id = this.id)
   return FirestoreCourse(
@@ -1997,8 +2132,8 @@ private fun DocumentSnapshot.toFirestoreCourse(): FirestoreCourse {
     totalNotes = (data["totalNotes"] as? Number)?.toLong() ?: (data["totalNotes"]?.toString()?.toLongOrNull()) ?: 0L,
     isPublished = (data["isPublished"] as? Boolean) ?: (data["isPublished"]?.toString()?.toBooleanStrictOrNull()) ?: true,
     orderIndex = (data["orderIndex"] as? Number)?.toLong() ?: (data["orderIndex"]?.toString()?.toLongOrNull()) ?: 0L,
-    createdAt = data["createdAt"] as? Timestamp,
-    updatedAt = data["updatedAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt"),
+    updatedAt = safeTimestamp("updatedAt")
   )
 }
 
@@ -2010,8 +2145,8 @@ private fun DocumentSnapshot.toFirestoreTopic(): FirestoreTopic {
     title = data["title"] as? String ?: "",
     description = data["description"] as? String ?: "",
     orderIndex = (data["orderIndex"] as? Number)?.toLong() ?: (data["orderIndex"]?.toString()?.toLongOrNull()) ?: 0L,
-    createdAt = data["createdAt"] as? Timestamp,
-    updatedAt = data["updatedAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt"),
+    updatedAt = safeTimestamp("updatedAt")
   )
 }
 
@@ -2038,7 +2173,7 @@ private fun DocumentSnapshot.toFirestoreQuestion(): FirestoreQuestion {
     examType = data["examType"] as? String ?: "",
     isVerified = (data["isVerified"] as? Boolean) ?: (data["isVerified"]?.toString()?.toBooleanStrictOrNull()) ?: true,
     isPublished = (data["isPublished"] as? Boolean) ?: (data["isPublished"]?.toString()?.toBooleanStrictOrNull()) ?: true,
-    createdAt = data["createdAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt")
   )
 }
 
@@ -2059,8 +2194,8 @@ private fun DocumentSnapshot.toFirestoreNote(): FirestoreNote {
     keyFormulas = data["keyFormulas"] as? String ?: "",
     contentMarkdown = (data["contentMarkdown"] as? String) ?: (data["content"] as? String) ?: "",
     isPublished = (data["isPublished"] as? Boolean) ?: (data["isPublished"]?.toString()?.toBooleanStrictOrNull()) ?: true,
-    createdAt = data["createdAt"] as? Timestamp,
-    updatedAt = data["updatedAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt"),
+    updatedAt = safeTimestamp("updatedAt")
   )
 }
 
@@ -2081,7 +2216,7 @@ private fun DocumentSnapshot.toFirestorePastExam(): FirestorePastExam {
     isVerified = (data["isVerified"] as? Boolean) ?: (data["isVerified"]?.toString()?.toBooleanStrictOrNull()) ?: true,
     documentSummary = data["documentSummary"] as? String ?: "",
     isPublished = (data["isPublished"] as? Boolean) ?: (data["isPublished"]?.toString()?.toBooleanStrictOrNull()) ?: true,
-    createdAt = data["createdAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt")
   )
 }
 
@@ -2095,7 +2230,7 @@ private fun DocumentSnapshot.toFirestoreAnnouncement(): FirestoreAnnouncement {
     author = data["author"] as? String ?: "TTS Directorate",
     isUrgent = (data["isUrgent"] as? Boolean) ?: (data["isUrgent"]?.toString()?.toBooleanStrictOrNull()) ?: false,
     isPublished = (data["isPublished"] as? Boolean) ?: (data["isPublished"]?.toString()?.toBooleanStrictOrNull()) ?: true,
-    createdAt = data["createdAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt")
   )
 }
 
@@ -2108,9 +2243,9 @@ private fun DocumentSnapshot.toFirestoreAccessCode(): FirestoreAccessCode {
     redeemedByUserId = data["redeemedByUserId"] as? String ?: "",
     redeemedByEmail = data["redeemedByEmail"] as? String ?: "",
     note = data["note"] as? String ?: "Permanent Academic Pass",
-    createdAt = data["createdAt"] as? Timestamp,
-    expiresAt = data["expiresAt"] as? Timestamp,
-    redeemedAt = data["redeemedAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt"),
+    expiresAt = safeTimestamp("expiresAt"),
+    redeemedAt = safeTimestamp("redeemedAt")
   )
 }
 
@@ -2130,8 +2265,8 @@ private fun DocumentSnapshot.toFirestoreUserProfile(): FirestoreUserProfile {
     questionsAnsweredCount = (data["questionsAnsweredCount"] as? Number)?.toLong() ?: 0L,
     correctAnswersCount = (data["correctAnswersCount"] as? Number)?.toLong() ?: 0L,
     enrolledCourses = (data["enrolledCourses"] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
-    createdAt = data["createdAt"] as? Timestamp,
-    updatedAt = data["updatedAt"] as? Timestamp
+    createdAt = safeTimestamp("createdAt"),
+    updatedAt = safeTimestamp("updatedAt")
   )
 }
 
@@ -2141,10 +2276,32 @@ private fun DocumentSnapshot.toFirestoreQuizAttempt(): FirestoreQuizAttempt {
     id = (data["id"] as? String)?.ifBlank { this.id } ?: this.id,
     userId = data["userId"] as? String ?: "",
     courseId = data["courseId"] as? String ?: "",
+    courseTitle = data["courseTitle"] as? String ?: "",
     topicId = data["topicId"] as? String ?: "",
+    topicTitle = data["topicTitle"] as? String ?: "",
+    examId = data["examId"] as? String ?: "",
+    isExamMode = (data["isExamMode"] as? Boolean) ?: (data["isExamMode"]?.toString()?.toBooleanStrictOrNull()) ?: false,
     score = (data["score"] as? Number)?.toLong() ?: 0L,
+    incorrectCount = (data["incorrectCount"] as? Number)?.toLong() ?: 0L,
     totalQuestions = (data["totalQuestions"] as? Number)?.toLong() ?: 0L,
     percentage = (data["percentage"] as? Number)?.toLong() ?: 0L,
-    completedAt = data["completedAt"] as? Timestamp
+    timeSpentSeconds = (data["timeSpentSeconds"] as? Number)?.toLong() ?: 0L,
+    answersJson = data["answersJson"] as? String ?: "",
+    completedAt = safeTimestamp("completedAt")
+  )
+}
+
+private fun DocumentSnapshot.toFirestoreBookmark(): FirestoreBookmark {
+  val data = this.data ?: return FirestoreBookmark(id = this.id)
+  return FirestoreBookmark(
+    id = (data["id"] as? String)?.ifBlank { this.id } ?: this.id,
+    userId = data["userId"] as? String ?: "",
+    itemType = (data["itemType"] as? String)?.ifBlank { "QUESTION" } ?: "QUESTION",
+    questionId = data["questionId"] as? String ?: "",
+    courseId = data["courseId"] as? String ?: "",
+    courseTitle = data["courseTitle"] as? String ?: "",
+    topicId = data["topicId"] as? String ?: "",
+    title = data["title"] as? String ?: "",
+    savedAt = safeTimestamp("savedAt")
   )
 }

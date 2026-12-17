@@ -16,10 +16,7 @@ import com.example.data.local.model.TopicEntity
 import com.example.data.local.model.UserEntity
 import com.example.data.firestore.CloudAdminDiagnostic
 import com.example.data.firestore.FirestoreRepository
-import com.example.data.firestore.model.FirestoreBookmark
-import com.example.data.firestore.model.FirestoreQuizAttempt
 import com.example.data.firestore.model.FirestoreStudyNote
-import com.example.data.firestore.model.FirestoreUserProfile
 import com.example.data.remote.GeminiTutorService
 import com.example.data.remote.StudyFlashcard
 import com.example.data.remote.TutorContextPayload
@@ -198,7 +195,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isEmailVerifiedOverride = tokenEmailVerified
           )
           loadUserData(uid)
-          val report = repository.syncFromCloudNow()
+          val report = repository.syncFromCloudNow(refreshSelfProfile = false)
           if (repository.isAdminRole(profile.role) || hasAdminClaim || repository.isSystemAdminEmail(email)) {
             _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
           } else {
@@ -224,7 +221,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           )
           loadUserData(localUser.id)
           if (isOnline.value) {
-            repository.syncFromCloudNow()
+            repository.syncFromCloudNow(refreshSelfProfile = false)
           }
           _cloudAdminDiagnostic.value = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
           if (isOnline.value) {
@@ -291,7 +288,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           }
         }
 
-        val report = repository.syncFromCloudNow()
+        val report = repository.syncFromCloudNow(refreshSelfProfile = false)
         val diag = firestoreRepository.diagnoseAdminAccess(forceRefreshToken = false)
         _cloudAdminDiagnostic.value = diag
 
@@ -1669,23 +1666,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
       // Update offline cache statistics for quiz progress
       _offlineCacheStats.value = repository.getOfflineCacheStats(userId)
-
-      // Also persist to real cloud Firestore database if online
-      try {
-        val fbUser = FirebaseAuth.getInstance().currentUser
-        if (fbUser != null && isOnline.value) {
-          val fsAttempt = FirestoreQuizAttempt(
-            id = attempt.id,
-            userId = fbUser.uid,
-            courseId = attempt.courseId,
-            topicId = attempt.topicId ?: "",
-            score = attempt.correctCount.toLong(),
-            totalQuestions = attempt.totalQuestions.toLong(),
-            percentage = attempt.scorePercent.toLong()
-          )
-          firestoreRepository.recordQuizAttempt(fsAttempt)
-        }
-      } catch (_: Exception) {}
     }
   }
 
@@ -1707,18 +1687,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val user = currentUser.value ?: return
     viewModelScope.launch {
       val isSaved = repository.toggleBookmark(user.id, itemType, itemId, courseId, courseTitle, title)
+      _offlineCacheStats.value = repository.getOfflineCacheStats(user.id)
       showMessage(if (isSaved) "Saved to bookmarks" else "Removed from bookmarks")
-      val fbUser = FirebaseAuth.getInstance().currentUser
-      if (fbUser != null && isSaved) {
-        val fsBookmark = FirestoreBookmark(
-          id = "bm_${UUID.randomUUID().toString().take(8)}",
-          userId = fbUser.uid,
-          questionId = itemId,
-          courseId = courseId,
-          topicId = ""
-        )
-        firestoreRepository.addBookmark(fsBookmark)
-      }
     }
   }
 
@@ -1729,6 +1699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun removeBookmark(bookmarkId: String) {
     viewModelScope.launch {
       repository.deleteBookmark(bookmarkId)
+      _offlineCacheStats.value = repository.getOfflineCacheStats(currentUser.value?.id)
       showMessage("Bookmark removed")
     }
   }

@@ -19,6 +19,7 @@ import com.example.data.local.model.UserPreferenceEntity
 import com.example.util.NetworkConnectivityObserver
 import com.example.util.SecurityUtils
 import com.google.firebase.auth.FirebaseAuth
+import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
@@ -102,12 +105,14 @@ class TtsRepository(
 
   private val secureRandom = SecureRandom()
   private val redemptionLock = Any()
+  private val syncMutex = Mutex()
   private var failedRedemptionCount = 0
   private var redemptionCooldownUntilMs = 0L
 
   companion object {
     private const val MAX_FAILED_REDEMPTIONS = 5
     private const val REDEMPTION_COOLDOWN_MS = 60_000L
+    private const val PREF_CLOUD_CURRICULUM_SYNCED = "cloud_curriculum_synced"
     private val ACCESS_CODE_PATTERN = Regex("^[A-Z0-9_-]{6}$")
   }
 
@@ -206,16 +211,47 @@ class TtsRepository(
     accessCodeDao.insertAccessCodes(codes)
   }
 
+  private suspend fun isCloudCurriculumSynced(): Boolean {
+    return prefDao.getPreference(PREF_CLOUD_CURRICULUM_SYNCED) == "true"
+  }
+
+  private suspend fun markCloudCurriculumSynced() {
+    prefDao.setPreference(UserPreferenceEntity(PREF_CLOUD_CURRICULUM_SYNCED, "true"))
+  }
+
   private suspend fun reconcileCoursesFromCloud(entities: List<CourseEntity>) {
     if (entities.isEmpty()) return
-    courseDao.insertCourses(entities)
-    val validCourseIds = entities.map { it.id }
-    courseDao.deleteCoursesNotIn(validCourseIds)
-    topicDao.deleteTopicsForCoursesNotIn(validCourseIds)
-    questionDao.deleteQuestionsForCoursesNotIn(validCourseIds)
-    noteDao.deleteNotesForCoursesNotIn(validCourseIds)
-    pastExamDao.deletePastExamsForCoursesNotIn(validCourseIds)
-    validCourseIds.forEach { courseDao.recalculateCounts(it) }
+    markCloudCurriculumSynced()
+    database.withTransaction {
+      courseDao.insertCourses(entities)
+      val validCourseIds = entities.map { it.id }
+      courseDao.deleteCoursesNotIn(validCourseIds)
+      topicDao.deleteTopicsForCoursesNotIn(validCourseIds)
+      questionDao.deleteQuestionsForCoursesNotIn(validCourseIds)
+      noteDao.deleteNotesForCoursesNotIn(validCourseIds)
+      pastExamDao.deletePastExamsForCoursesNotIn(validCourseIds)
+      validCourseIds.forEach { courseDao.recalculateCounts(it) }
+    }
+  }
+
+  private suspend fun reconcileUserBookmarksFromCloud(userId: String, cloudBookmarks: List<FirestoreBookmark>) {
+    database.withTransaction {
+      if (cloudBookmarks.isNotEmpty()) {
+        val entities = cloudBookmarks.map { it.toEntity(fallbackUserId = userId) }
+        bookmarkDao.insertBookmarks(entities)
+        bookmarkDao.deleteBookmarksNotInForUser(userId, entities.map { it.id })
+      } else {
+        bookmarkDao.deleteBookmarksForUser(userId)
+      }
+    }
+  }
+
+  private suspend fun reconcileUserQuizAttemptsFromCloud(userId: String, cloudAttempts: List<FirestoreQuizAttempt>) {
+    if (cloudAttempts.isEmpty()) return
+    database.withTransaction {
+      val entities = cloudAttempts.map { it.toEntity(fallbackUserId = userId) }
+      quizAttemptDao.insertAttempts(entities)
+    }
   }
 
   private suspend fun <T> collectWithRetry(
@@ -270,6 +306,8 @@ class TtsRepository(
                     val isAdmin = isAdminRole(normalizedRole)
                     val isPrem = cloudProfile.isPremium || isAdmin
                     val existing = userDao.getUserById(signedInUid)
+                    val cloudQ = cloudProfile.questionsAnsweredCount.toInt().coerceAtLeast(0)
+                    val cloudC = cloudProfile.correctAnswersCount.toInt().coerceAtLeast(0)
                     val syncedEntity = if (existing == null) {
                       cloudProfile.toEntity().copy(role = normalizedRole, isPremium = isPrem)
                     } else {
@@ -280,7 +318,9 @@ class TtsRepository(
                         department = cloudProfile.department.ifBlank { existing.department },
                         studentId = cloudProfile.studentId.ifBlank { existing.studentId },
                         isPremium = isPrem,
-                        activationCode = cloudProfile.activationCode.ifBlank { null }
+                        activationCode = cloudProfile.activationCode.ifBlank { null },
+                        questionsAnsweredCount = maxOf(existing.questionsAnsweredCount, cloudQ),
+                        correctAnswersCount = maxOf(existing.correctAnswersCount, cloudC)
                       )
                     }
                     userDao.insertUser(syncedEntity)
@@ -291,39 +331,61 @@ class TtsRepository(
                 }
               }
 
+              // Real-time listener for the signed-in user's quiz attempts
+              launch {
+                collectWithRetry("user_quiz_attempts", { fs.observeUserQuizAttempts(signedInUid) }) { cloudAttempts ->
+                  reconcileUserQuizAttemptsFromCloud(signedInUid, cloudAttempts)
+                }
+              }
+
+              // Real-time listener for the signed-in user's bookmarks
+              launch {
+                collectWithRetry("user_bookmarks", { fs.observeUserBookmarks(signedInUid) }) { cloudBookmarks ->
+                  reconcileUserBookmarksFromCloud(signedInUid, cloudBookmarks)
+                }
+              }
+
               if (isAdminSession) {
                 launch {
                   collectWithRetry("users", { fs.observeAllUsers() }) { cloudUsers ->
                     if (cloudUsers.isNotEmpty()) {
-                      cloudUsers.forEach { profile ->
-                        val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
-                        if (cleanId.isNotBlank()) {
-                          val existing = userDao.getUserById(cleanId)
-                          val normalizedRole = when (profile.role.trim().uppercase()) {
-                            "SUPER_ADMIN" -> "SUPER_ADMIN"
-                            "ADMIN" -> "ADMIN"
-                            else -> "STUDENT"
-                          }
-                          val isAdmin = isAdminRole(normalizedRole)
-                          val isPrem = profile.isPremium || isAdmin
-                          val currentUid = _currentUser.value?.id
-                          if (existing == null) {
-                            val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
-                            userDao.insertUser(entity)
-                            if (currentUid == cleanId) {
-                              _currentUser.value = entity
+                      database.withTransaction {
+                        cloudUsers.forEach { profile ->
+                          val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
+                          if (cleanId.isNotBlank()) {
+                            val existing = userDao.getUserById(cleanId)
+                            val normalizedRole = when (profile.role.trim().uppercase()) {
+                              "SUPER_ADMIN" -> "SUPER_ADMIN"
+                              "ADMIN" -> "ADMIN"
+                              else -> "STUDENT"
                             }
-                          } else {
-                            val updated = existing.copy(
-                              name = profile.name.ifBlank { existing.name },
-                              role = normalizedRole,
-                              department = profile.department.ifBlank { existing.department },
-                              studentId = profile.studentId.ifBlank { existing.studentId },
-                              isPremium = isPrem
-                            )
-                            userDao.updateUser(updated)
-                            if (currentUid == cleanId) {
-                              _currentUser.value = updated
+                            val isAdmin = isAdminRole(normalizedRole)
+                            val isPrem = profile.isPremium || isAdmin
+                            val cloudQ = profile.questionsAnsweredCount.toInt().coerceAtLeast(0)
+                            val cloudC = profile.correctAnswersCount.toInt().coerceAtLeast(0)
+                            val currentUid = _currentUser.value?.id
+                            if (existing == null) {
+                              val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
+                              userDao.insertUser(entity)
+                              if (currentUid == cleanId) {
+                                _currentUser.value = entity
+                              }
+                            } else {
+                              val updated = existing.copy(
+                                name = profile.name.ifBlank { existing.name },
+                                email = profile.email.ifBlank { existing.email },
+                                role = normalizedRole,
+                                department = profile.department.ifBlank { existing.department },
+                                studentId = profile.studentId.ifBlank { existing.studentId },
+                                isPremium = isPrem,
+                                activationCode = profile.activationCode.ifBlank { null },
+                                questionsAnsweredCount = maxOf(existing.questionsAnsweredCount, cloudQ),
+                                correctAnswersCount = maxOf(existing.correctAnswersCount, cloudC)
+                              )
+                              userDao.updateUser(updated)
+                              if (currentUid == cleanId) {
+                                _currentUser.value = updated
+                              }
                             }
                           }
                         }
@@ -333,12 +395,14 @@ class TtsRepository(
                 }
                 launch {
                   collectWithRetry("access_codes", { fs.observeAccessCodes() }) { cloudCodes ->
-                    if (cloudCodes.isNotEmpty()) {
-                      val entities = cloudCodes.map { it.toEntity() }
-                      accessCodeDao.insertAccessCodes(entities)
-                      accessCodeDao.deleteAccessCodesNotIn(entities.map { it.code })
-                    } else {
-                      accessCodeDao.deleteAllAccessCodes()
+                    database.withTransaction {
+                      if (cloudCodes.isNotEmpty()) {
+                        val entities = cloudCodes.map { it.toEntity() }
+                        accessCodeDao.insertAccessCodes(entities)
+                        accessCodeDao.deleteAccessCodesNotIn(entities.map { it.code })
+                      } else {
+                        accessCodeDao.deleteAllAccessCodes()
+                      }
                     }
                   }
                 }
@@ -347,12 +411,14 @@ class TtsRepository(
             // Announcements stream
             launch {
               collectWithRetry("announcements", { fs.observeAnnouncements() }) { cloudAnnouncements ->
-                if (cloudAnnouncements.isNotEmpty()) {
-                  val entities = cloudAnnouncements.map { it.toEntity() }
-                  announcementDao.insertAnnouncements(entities)
-                  announcementDao.deleteAnnouncementsNotIn(entities.map { it.id })
-                } else {
-                  announcementDao.deleteAllAnnouncements()
+                database.withTransaction {
+                  if (cloudAnnouncements.isNotEmpty()) {
+                    val entities = cloudAnnouncements.map { it.toEntity() }
+                    announcementDao.insertAnnouncements(entities)
+                    announcementDao.deleteAnnouncementsNotIn(entities.map { it.id })
+                  } else {
+                    announcementDao.deleteAllAnnouncements()
+                  }
                 }
               }
             }
@@ -370,9 +436,14 @@ class TtsRepository(
             launch {
               collectWithRetry("topics", { fs.observeTopics() }) { cloudTopics ->
                 if (cloudTopics.isNotEmpty()) {
+                  markCloudCurriculumSynced()
                   val entities = cloudTopics.map { it.toEntity() }
-                  topicDao.insertTopics(entities)
-                  topicDao.deleteTopicsNotIn(entities.map { it.id })
+                  database.withTransaction {
+                    topicDao.insertTopics(entities)
+                    topicDao.deleteTopicsNotIn(entities.map { it.id })
+                  }
+                } else if (isCloudCurriculumSynced()) {
+                  topicDao.deleteAllTopics()
                 }
               }
             }
@@ -381,11 +452,21 @@ class TtsRepository(
             launch {
               collectWithRetry("questions", { fs.observeQuestions() }) { cloudQuestions ->
                 if (cloudQuestions.isNotEmpty()) {
+                  markCloudCurriculumSynced()
                   val entities = cloudQuestions.map { it.toEntity() }
-                  questionDao.insertQuestions(entities)
-                  questionDao.deleteQuestionsNotIn(entities.map { it.id })
-                  courseDao.getAllCourses().forEach { c ->
-                    courseDao.recalculateCounts(c.id)
+                  database.withTransaction {
+                    questionDao.insertQuestions(entities)
+                    questionDao.deleteQuestionsNotIn(entities.map { it.id })
+                    courseDao.getAllCourses().forEach { c ->
+                      courseDao.recalculateCounts(c.id)
+                    }
+                  }
+                } else if (isCloudCurriculumSynced()) {
+                  database.withTransaction {
+                    questionDao.deleteAllQuestions()
+                    courseDao.getAllCourses().forEach { c ->
+                      courseDao.recalculateCounts(c.id)
+                    }
                   }
                 }
               }
@@ -395,11 +476,21 @@ class TtsRepository(
             launch {
               collectWithRetry("notes", { fs.observeNotes() }) { cloudNotes ->
                 if (cloudNotes.isNotEmpty()) {
+                  markCloudCurriculumSynced()
                   val entities = cloudNotes.map { it.toEntity() }
-                  noteDao.insertNotes(entities)
-                  noteDao.deleteNotesNotIn(entities.map { it.id })
-                  courseDao.getAllCourses().forEach { c ->
-                    courseDao.recalculateCounts(c.id)
+                  database.withTransaction {
+                    noteDao.insertNotes(entities)
+                    noteDao.deleteNotesNotIn(entities.map { it.id })
+                    courseDao.getAllCourses().forEach { c ->
+                      courseDao.recalculateCounts(c.id)
+                    }
+                  }
+                } else if (isCloudCurriculumSynced()) {
+                  database.withTransaction {
+                    noteDao.deleteAllNotes()
+                    courseDao.getAllCourses().forEach { c ->
+                      courseDao.recalculateCounts(c.id)
+                    }
                   }
                 }
               }
@@ -409,9 +500,14 @@ class TtsRepository(
             launch {
               collectWithRetry("past_exams", { fs.observePastExams() }) { cloudExams ->
                 if (cloudExams.isNotEmpty()) {
+                  markCloudCurriculumSynced()
                   val entities = cloudExams.map { it.toEntity() }
-                  pastExamDao.insertPastExams(entities)
-                  pastExamDao.deletePastExamsNotIn(entities.map { it.id })
+                  database.withTransaction {
+                    pastExamDao.insertPastExams(entities)
+                    pastExamDao.deletePastExamsNotIn(entities.map { it.id })
+                  }
+                } else if (isCloudCurriculumSynced()) {
+                  pastExamDao.deleteAllPastExams()
                 }
               }
             }
@@ -421,187 +517,245 @@ class TtsRepository(
     }
   }
 
-  suspend fun syncFromCloudNow(): CloudSyncReport = withContext(Dispatchers.IO) {
-    val fs = firestoreRepository ?: return@withContext CloudSyncReport(
-      isAuthenticated = false,
-      errors = listOf("Cloud repository unavailable.")
-    )
-    val fbUser = FirebaseAuth.getInstance().currentUser ?: return@withContext CloudSyncReport(
-      isAuthenticated = false,
-      errors = listOf("Google sign-in session required to sync from cloud.")
-    )
+  suspend fun syncFromCloudNow(refreshSelfProfile: Boolean = true): CloudSyncReport = withContext(Dispatchers.IO) {
+    syncMutex.withLock {
+      val fs = firestoreRepository ?: return@withContext CloudSyncReport(
+        isAuthenticated = false,
+        errors = listOf("Cloud repository unavailable.")
+      )
+      val fbUser = FirebaseAuth.getInstance().currentUser ?: return@withContext CloudSyncReport(
+        isAuthenticated = false,
+        errors = listOf("Google sign-in session required to sync from cloud.")
+      )
 
-    // Refresh signed-in user's own cloud profile so role promotions/invites apply immediately
-    fs.getOrCreateUserProfile(
-      userId = fbUser.uid,
-      email = fbUser.email ?: (_currentUser.value?.email ?: ""),
-      name = fbUser.displayName ?: (_currentUser.value?.name ?: "TTS Student")
-    ).onSuccess { cloudSelf ->
-      val isAdmin = isAdminRole(cloudSelf.role)
-      val resolvedRole = when (cloudSelf.role.trim().uppercase()) {
-        "SUPER_ADMIN" -> "SUPER_ADMIN"
-        "ADMIN" -> "ADMIN"
-        else -> "STUDENT"
-      }
-      val existingSelf = userDao.getUserById(fbUser.uid)
-      if (existingSelf != null) {
-        val updatedSelf = existingSelf.copy(
-          role = resolvedRole,
-          isPremium = isAdmin || cloudSelf.isPremium,
-          department = cloudSelf.department.ifBlank { existingSelf.department },
-          studentId = cloudSelf.studentId.ifBlank { existingSelf.studentId }
-        )
-        userDao.updateUser(updatedSelf)
-        if (_currentUser.value?.id == fbUser.uid) {
-          _currentUser.value = updatedSelf
+      // Refresh signed-in user's own cloud profile so role promotions/invites apply immediately
+      if (refreshSelfProfile) {
+        fs.getOrCreateUserProfile(
+          userId = fbUser.uid,
+          email = fbUser.email ?: (_currentUser.value?.email ?: ""),
+          name = fbUser.displayName ?: (_currentUser.value?.name ?: "TTS Student")
+        ).onSuccess { cloudSelf ->
+          val isAdmin = isAdminRole(cloudSelf.role)
+          val resolvedRole = when (cloudSelf.role.trim().uppercase()) {
+            "SUPER_ADMIN" -> "SUPER_ADMIN"
+            "ADMIN" -> "ADMIN"
+            else -> "STUDENT"
+          }
+          val cloudQ = cloudSelf.questionsAnsweredCount.toInt().coerceAtLeast(0)
+          val cloudC = cloudSelf.correctAnswersCount.toInt().coerceAtLeast(0)
+          val existingSelf = userDao.getUserById(fbUser.uid)
+          if (existingSelf != null) {
+            val updatedSelf = existingSelf.copy(
+              name = cloudSelf.name.ifBlank { existingSelf.name },
+              email = cloudSelf.email.ifBlank { existingSelf.email },
+              role = resolvedRole,
+              isPremium = isAdmin || cloudSelf.isPremium,
+              department = cloudSelf.department.ifBlank { existingSelf.department },
+              studentId = cloudSelf.studentId.ifBlank { existingSelf.studentId },
+              activationCode = cloudSelf.activationCode.ifBlank { null },
+              questionsAnsweredCount = maxOf(existingSelf.questionsAnsweredCount, cloudQ),
+              correctAnswersCount = maxOf(existingSelf.correctAnswersCount, cloudC)
+            )
+            userDao.updateUser(updatedSelf)
+            if (_currentUser.value?.id == fbUser.uid) {
+              _currentUser.value = updatedSelf
+            }
+          }
         }
       }
-    }
 
-    val errors = mutableListOf<String>()
-    var coursesCount = 0
-    var topicsCount = 0
-    var questionsCount = 0
-    var notesCount = 0
-    var pastExamsCount = 0
-    var announcementsCount = 0
+      val errors = mutableListOf<String>()
+      var coursesCount = 0
+      var topicsCount = 0
+      var questionsCount = 0
+      var notesCount = 0
+      var pastExamsCount = 0
+      var announcementsCount = 0
 
-    // Sync Announcements
-    fs.fetchLatestAnnouncements().onSuccess { announcements ->
-      announcementsCount = announcements.size
-      if (announcements.isNotEmpty()) {
-        val entities = announcements.map { it.toEntity() }
-        announcementDao.insertAnnouncements(entities)
-        announcementDao.deleteAnnouncementsNotIn(entities.map { it.id })
-      } else {
-        announcementDao.deleteAllAnnouncements()
+      // Sync Announcements
+      fs.fetchLatestAnnouncements().onSuccess { announcements ->
+        announcementsCount = announcements.size
+        database.withTransaction {
+          if (announcements.isNotEmpty()) {
+            val entities = announcements.map { it.toEntity() }
+            announcementDao.insertAnnouncements(entities)
+            announcementDao.deleteAnnouncementsNotIn(entities.map { it.id })
+          } else {
+            announcementDao.deleteAllAnnouncements()
+          }
+        }
+      }.onFailure { e ->
+        Log.e("TtsRepository", "Announcements sync error", e)
+        errors.add("Announcements: ${e.message ?: "sync failed"}")
       }
-    }.onFailure { e ->
-      Log.e("TtsRepository", "Announcements sync error", e)
-      errors.add("Announcements: ${e.message ?: "sync failed"}")
-    }
 
-    // Sync Courses (reconcile local Room with authoritative cloud courses when non-empty)
-    fs.fetchLatestCourses().onSuccess { courses ->
-      coursesCount = courses.size
-      if (courses.isNotEmpty()) {
-        reconcileCoursesFromCloud(courses.map { it.toEntity() })
+      // Sync Courses (reconcile local Room with authoritative cloud courses when non-empty)
+      fs.fetchLatestCourses().onSuccess { courses ->
+        coursesCount = courses.size
+        if (courses.isNotEmpty()) {
+          reconcileCoursesFromCloud(courses.map { it.toEntity() })
+        }
+      }.onFailure { e ->
+        Log.e("TtsRepository", "Courses sync error", e)
+        errors.add("Courses: ${e.message ?: "sync failed"}")
       }
-    }.onFailure { e ->
-      Log.e("TtsRepository", "Courses sync error", e)
-      errors.add("Courses: ${e.message ?: "sync failed"}")
-    }
 
-    // Sync Sections / Topics
-    fs.fetchLatestTopics().onSuccess { topics ->
-      topicsCount = topics.size
-      if (topics.isNotEmpty()) {
-        val entities = topics.map { it.toEntity() }
-        topicDao.insertTopics(entities)
-        topicDao.deleteTopicsNotIn(entities.map { it.id })
+      val cloudSynced = isCloudCurriculumSynced() || coursesCount > 0
+
+      // Sync Sections / Topics
+      fs.fetchLatestTopics().onSuccess { topics ->
+        topicsCount = topics.size
+        if (topics.isNotEmpty()) {
+          markCloudCurriculumSynced()
+          val entities = topics.map { it.toEntity() }
+          database.withTransaction {
+            topicDao.insertTopics(entities)
+            topicDao.deleteTopicsNotIn(entities.map { it.id })
+          }
+        } else if (cloudSynced) {
+          topicDao.deleteAllTopics()
+        }
+      }.onFailure { e ->
+        Log.e("TtsRepository", "Topics sync error", e)
+        errors.add("Topics: ${e.message ?: "sync failed"}")
       }
-    }.onFailure { e ->
-      Log.e("TtsRepository", "Topics sync error", e)
-      errors.add("Topics: ${e.message ?: "sync failed"}")
-    }
 
-    // Sync Questions
-    fs.fetchLatestQuestions().onSuccess { questions ->
-      questionsCount = questions.size
-      if (questions.isNotEmpty()) {
-        val entities = questions.map { it.toEntity() }
-        questionDao.insertQuestions(entities)
-        questionDao.deleteQuestionsNotIn(entities.map { it.id })
+      // Sync Questions
+      fs.fetchLatestQuestions().onSuccess { questions ->
+        questionsCount = questions.size
+        if (questions.isNotEmpty()) {
+          markCloudCurriculumSynced()
+          val entities = questions.map { it.toEntity() }
+          database.withTransaction {
+            questionDao.insertQuestions(entities)
+            questionDao.deleteQuestionsNotIn(entities.map { it.id })
+          }
+        } else if (cloudSynced) {
+          questionDao.deleteAllQuestions()
+        }
+      }.onFailure { e ->
+        Log.e("TtsRepository", "Questions sync error", e)
+        errors.add("Questions: ${e.message ?: "sync failed"}")
       }
-    }.onFailure { e ->
-      Log.e("TtsRepository", "Questions sync error", e)
-      errors.add("Questions: ${e.message ?: "sync failed"}")
-    }
 
-    // Sync Revision Notes
-    fs.fetchLatestNotes().onSuccess { notes ->
-      notesCount = notes.size
-      if (notes.isNotEmpty()) {
-        val entities = notes.map { it.toEntity() }
-        noteDao.insertNotes(entities)
-        noteDao.deleteNotesNotIn(entities.map { it.id })
+      // Sync Revision Notes
+      fs.fetchLatestNotes().onSuccess { notes ->
+        notesCount = notes.size
+        if (notes.isNotEmpty()) {
+          markCloudCurriculumSynced()
+          val entities = notes.map { it.toEntity() }
+          database.withTransaction {
+            noteDao.insertNotes(entities)
+            noteDao.deleteNotesNotIn(entities.map { it.id })
+          }
+        } else if (cloudSynced) {
+          noteDao.deleteAllNotes()
+        }
+      }.onFailure { e ->
+        Log.e("TtsRepository", "Notes sync error", e)
+        errors.add("Notes: ${e.message ?: "sync failed"}")
       }
-    }.onFailure { e ->
-      Log.e("TtsRepository", "Notes sync error", e)
-      errors.add("Notes: ${e.message ?: "sync failed"}")
-    }
 
-    // Sync Past Exams
-    fs.fetchLatestPastExams().onSuccess { exams ->
-      pastExamsCount = exams.size
-      if (exams.isNotEmpty()) {
-        val entities = exams.map { it.toEntity() }
-        pastExamDao.insertPastExams(entities)
-        pastExamDao.deletePastExamsNotIn(entities.map { it.id })
+      // Sync Past Exams
+      fs.fetchLatestPastExams().onSuccess { exams ->
+        pastExamsCount = exams.size
+        if (exams.isNotEmpty()) {
+          markCloudCurriculumSynced()
+          val entities = exams.map { it.toEntity() }
+          database.withTransaction {
+            pastExamDao.insertPastExams(entities)
+            pastExamDao.deletePastExamsNotIn(entities.map { it.id })
+          }
+        } else if (cloudSynced) {
+          pastExamDao.deleteAllPastExams()
+        }
+      }.onFailure { e ->
+        Log.e("TtsRepository", "Past exams sync error", e)
+        errors.add("Past exams: ${e.message ?: "sync failed"}")
       }
-    }.onFailure { e ->
-      Log.e("TtsRepository", "Past exams sync error", e)
-      errors.add("Past exams: ${e.message ?: "sync failed"}")
-    }
 
-    // Refresh note/question counters on all synced courses
-    courseDao.getAllCourses().forEach { c ->
-      courseDao.recalculateCounts(c.id)
-    }
+      // Refresh note/question counters on all synced courses atomically
+      database.withTransaction {
+        courseDao.getAllCourses().forEach { c ->
+          courseDao.recalculateCounts(c.id)
+        }
+      }
 
-    // Sync Users & Roles (only for authenticated admins)
-    if (FirebaseAuth.getInstance().currentUser != null && isAdminRole(_currentUser.value?.role)) {
-      fs.fetchLatestUsers().onSuccess { users ->
-        if (users.isNotEmpty()) {
-          users.forEach { profile ->
-            val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
-            if (cleanId.isNotBlank()) {
-              val existing = userDao.getUserById(cleanId)
-              val isAdmin = isAdminRole(profile.role)
-              val normalizedRole = when (profile.role.trim().uppercase()) {
-                "SUPER_ADMIN" -> "SUPER_ADMIN"
-                "ADMIN" -> "ADMIN"
-                else -> "STUDENT"
-              }
-              val isPrem = profile.isPremium || isAdmin
-              val currentUid = _currentUser.value?.id
-              if (existing == null) {
-                val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
-                userDao.insertUser(entity)
-                if (currentUid == cleanId) {
-                  _currentUser.value = entity
-                }
-              } else {
-                val updated = existing.copy(
-                  name = profile.name.ifBlank { existing.name },
-                  role = normalizedRole,
-                  department = profile.department.ifBlank { existing.department },
-                  studentId = profile.studentId.ifBlank { existing.studentId },
-                  isPremium = isPrem
-                )
-                userDao.updateUser(updated)
-                if (currentUid == cleanId) {
-                  _currentUser.value = updated
+      // Sync signed-in student's quiz attempts and bookmarks
+      fs.fetchLatestUserQuizAttempts(fbUser.uid).onSuccess { cloudAttempts ->
+        reconcileUserQuizAttemptsFromCloud(fbUser.uid, cloudAttempts)
+      }.onFailure { e ->
+        Log.w("TtsRepository", "Quiz attempts sync error", e)
+      }
+
+      fs.fetchLatestUserBookmarks(fbUser.uid).onSuccess { cloudBookmarks ->
+        reconcileUserBookmarksFromCloud(fbUser.uid, cloudBookmarks)
+      }.onFailure { e ->
+        Log.w("TtsRepository", "Bookmarks sync error", e)
+      }
+
+      // Sync Users & Roles (only for authenticated admins)
+      if (FirebaseAuth.getInstance().currentUser != null && isAdminRole(_currentUser.value?.role)) {
+        fs.fetchLatestUsers().onSuccess { users ->
+          if (users.isNotEmpty()) {
+            database.withTransaction {
+              users.forEach { profile ->
+                val cleanId = if (profile.userId.isNotBlank()) profile.userId else profile.id
+                if (cleanId.isNotBlank()) {
+                  val existing = userDao.getUserById(cleanId)
+                  val isAdmin = isAdminRole(profile.role)
+                  val normalizedRole = when (profile.role.trim().uppercase()) {
+                    "SUPER_ADMIN" -> "SUPER_ADMIN"
+                    "ADMIN" -> "ADMIN"
+                    else -> "STUDENT"
+                  }
+                  val isPrem = profile.isPremium || isAdmin
+                  val cloudQ = profile.questionsAnsweredCount.toInt().coerceAtLeast(0)
+                  val cloudC = profile.correctAnswersCount.toInt().coerceAtLeast(0)
+                  val currentUid = _currentUser.value?.id
+                  if (existing == null) {
+                    val entity = profile.toEntity().copy(isPremium = isPrem, role = normalizedRole)
+                    userDao.insertUser(entity)
+                    if (currentUid == cleanId) {
+                      _currentUser.value = entity
+                    }
+                  } else {
+                    val updated = existing.copy(
+                      name = profile.name.ifBlank { existing.name },
+                      email = profile.email.ifBlank { existing.email },
+                      role = normalizedRole,
+                      department = profile.department.ifBlank { existing.department },
+                      studentId = profile.studentId.ifBlank { existing.studentId },
+                      isPremium = isPrem,
+                      activationCode = profile.activationCode.ifBlank { null },
+                      questionsAnsweredCount = maxOf(existing.questionsAnsweredCount, cloudQ),
+                      correctAnswersCount = maxOf(existing.correctAnswersCount, cloudC)
+                    )
+                    userDao.updateUser(updated)
+                    if (currentUid == cleanId) {
+                      _currentUser.value = updated
+                    }
+                  }
                 }
               }
             }
           }
+        }.onFailure { e ->
+          Log.e("TtsRepository", "Users sync error", e)
         }
-      }.onFailure { e ->
-        Log.e("TtsRepository", "Users sync error", e)
       }
-    }
 
-    CloudSyncReport(
-      coursesCount = coursesCount,
-      topicsCount = topicsCount,
-      questionsCount = questionsCount,
-      notesCount = notesCount,
-      pastExamsCount = pastExamsCount,
-      announcementsCount = announcementsCount,
-      errors = errors,
-      isAuthenticated = true
-    )
+      CloudSyncReport(
+        coursesCount = coursesCount,
+        topicsCount = topicsCount,
+        questionsCount = questionsCount,
+        notesCount = notesCount,
+        pastExamsCount = pastExamsCount,
+        announcementsCount = announcementsCount,
+        errors = errors,
+        isAuthenticated = true
+      )
+    }
   }
 
   suspend fun seedDatabaseToCloud(fs: FirestoreRepository) = withContext(Dispatchers.IO) {
@@ -636,6 +790,7 @@ class TtsRepository(
         isPublished = true
       )
       fs.saveAnnouncement(welcomeAnn).getOrThrow()
+      markCloudCurriculumSynced()
     } catch (e: Exception) {
       Log.e("TtsRepository", "Error seeding database to cloud", e)
       throw e
@@ -673,9 +828,13 @@ class TtsRepository(
       )
     }
     if (!isAdmin && user != null && user.email.isNotBlank()) {
-      fs.deleteAdminInvite(user.email)
+      fs.deleteAdminInvite(user.email).onFailure { err ->
+        Log.w("TtsRepository", "Failed to delete admin invite for ${user.email}", err)
+      }
     } else if (isAdmin && user != null && user.email.isNotBlank()) {
-      fs.saveAdminInvite(user.email, user.department)
+      fs.saveAdminInvite(user.email, user.department).onFailure { err ->
+        Log.w("TtsRepository", "Failed to save admin invite for ${user.email}", err)
+      }
     }
 
     val updated = user?.copy(
@@ -885,10 +1044,18 @@ class TtsRepository(
   }
 
   suspend fun updateStudentDepartmentAndGoal(userId: String, department: String, dailyGoalMinutes: Int) = withContext(Dispatchers.IO) {
-    userDao.updateUserDepartmentAndGoal(userId, department, dailyGoalMinutes)
+    val cleanDept = department.trim().ifBlank { "General Freshman Studies" }
+    userDao.updateUserDepartmentAndGoal(userId, cleanDept, dailyGoalMinutes)
     val updated = userDao.getUserById(userId)
     if (updated != null && _currentUser.value?.id == userId) {
       _currentUser.value = updated
+    }
+    val fbUser = currentFirebaseUser()
+    val fs = firestoreRepository
+    if (fs != null && fbUser != null && fbUser.uid == userId && (connectivityObserver == null || isNetworkConnected())) {
+      fs.updateUserProfilePreferences(userId, cleanDept).onFailure { err ->
+        Log.w("TtsRepository", "Failed to sync student department to cloud", err)
+      }
     }
   }
 
@@ -911,67 +1078,96 @@ class TtsRepository(
   }
 
   suspend fun saveCourse(course: CourseEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
-    val cleanCourse = course.copy(id = course.id.trim())
+    val cleanId = FirestoreRepository.normalizeDocId(course.id, "C")
+    val cleanCourse = course.copy(id = cleanId)
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to save courses to cloud.")
       }
       fs.saveCourse(cleanCourse, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    courseDao.insertCourse(cleanCourse)
-    courseDao.recalculateCounts(cleanCourse.id)
+    database.withTransaction {
+      courseDao.insertCourse(cleanCourse)
+      courseDao.recalculateCounts(cleanCourse.id)
+    }
   }
 
   suspend fun deleteCourse(courseId: String) = withContext(Dispatchers.IO) {
-    val courseTopics = topicDao.getTopicsForCourse(courseId)
-    val courseQuestions = questionDao.getQuestionsForCourse(courseId)
-    val courseNotes = noteDao.getNotesForCourse(courseId)
-    val courseExams = pastExamDao.getPastExamsForCourse(courseId)
+    val cleanCourseId = FirestoreRepository.normalizeDocId(courseId, "C")
+    val courseTopics = topicDao.getTopicsForCourse(cleanCourseId)
+    val courseQuestions = questionDao.getQuestionsForCourse(cleanCourseId)
+    val courseNotes = noteDao.getNotesForCourse(cleanCourseId)
+    val courseExams = pastExamDao.getPastExamsForCourse(cleanCourseId)
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to delete courses from cloud.")
       }
-      fs.deleteCourse(courseId).getOrElse { throw it }
+      fs.deleteCourse(cleanCourseId).getOrElse { throw it }
       courseTopics.forEach { topic ->
-        try { fs.deleteTopic(topic.id) } catch (_: Exception) {}
+        fs.deleteTopic(FirestoreRepository.normalizeDocId(topic.id, "T")).onFailure { err ->
+          Log.w("TtsRepository", "Failed to delete cloud topic ${topic.id}", err)
+        }
       }
       courseQuestions.forEach { question ->
-        try { fs.deleteQuestion(question.id) } catch (_: Exception) {}
+        fs.deleteQuestion(FirestoreRepository.normalizeDocId(question.id, "Q")).onFailure { err ->
+          Log.w("TtsRepository", "Failed to delete cloud question ${question.id}", err)
+        }
       }
       courseNotes.forEach { note ->
-        try { fs.deleteNote(note.id) } catch (_: Exception) {}
+        fs.deleteNote(FirestoreRepository.normalizeDocId(note.id, "NOTE")).onFailure { err ->
+          Log.w("TtsRepository", "Failed to delete cloud note ${note.id}", err)
+        }
       }
       courseExams.forEach { exam ->
-        try { fs.deletePastExam(exam.id) } catch (_: Exception) {}
+        fs.deletePastExam(FirestoreRepository.normalizeDocId(exam.id, "EXAM")).onFailure { err ->
+          Log.w("TtsRepository", "Failed to delete cloud past exam ${exam.id}", err)
+        }
       }
     }
-    courseDao.deleteCourse(courseId)
-    questionDao.deleteQuestionsForCourse(courseId)
-    noteDao.deleteNotesForCourse(courseId)
-    topicDao.deleteTopicsForCourse(courseId)
-    pastExamDao.deletePastExamsForCourse(courseId)
+    database.withTransaction {
+      courseDao.deleteCourse(cleanCourseId)
+      questionDao.deleteQuestionsForCourse(cleanCourseId)
+      noteDao.deleteNotesForCourse(cleanCourseId)
+      topicDao.deleteTopicsForCourse(cleanCourseId)
+      pastExamDao.deletePastExamsForCourse(cleanCourseId)
+      if (cleanCourseId != courseId) {
+        courseDao.deleteCourse(courseId)
+        questionDao.deleteQuestionsForCourse(courseId)
+        noteDao.deleteNotesForCourse(courseId)
+        topicDao.deleteTopicsForCourse(courseId)
+        pastExamDao.deletePastExamsForCourse(courseId)
+      }
+    }
   }
 
   fun getAllTopicsFlow(): Flow<List<TopicEntity>> = topicDao.getAllTopicsFlow()
 
   suspend fun saveTopic(topic: TopicEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
+    val cleanTopic = topic.copy(
+      id = FirestoreRepository.normalizeDocId(topic.id, "T"),
+      courseId = FirestoreRepository.normalizeDocId(topic.courseId, "C")
+    )
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to save sections to cloud.")
       }
-      fs.saveTopic(topic, isNewDocument = isNewDocument).getOrElse { throw it }
+      fs.saveTopic(cleanTopic, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    topicDao.insertTopic(topic)
+    topicDao.insertTopic(cleanTopic)
   }
 
   suspend fun deleteTopic(topicId: String) = withContext(Dispatchers.IO) {
+    val cleanId = FirestoreRepository.normalizeDocId(topicId, "T")
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to delete sections from cloud.")
       }
-      fs.deleteTopic(topicId).getOrElse { throw it }
+      fs.deleteTopic(cleanId).getOrElse { throw it }
     }
-    topicDao.deleteTopic(topicId)
+    topicDao.deleteTopic(cleanId)
+    if (cleanId != topicId) {
+      topicDao.deleteTopic(topicId)
+    }
   }
 
   // --- Questions ---
@@ -1001,9 +1197,9 @@ class TtsRepository(
 
   suspend fun saveQuestion(question: QuestionEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
     val cleanQuestion = question.copy(
-      id = question.id.trim(),
-      courseId = question.courseId.trim(),
-      topicId = question.topicId.trim().ifBlank { "T_GEN" }
+      id = FirestoreRepository.normalizeDocId(question.id, "Q"),
+      courseId = FirestoreRepository.normalizeDocId(question.courseId, "C"),
+      topicId = FirestoreRepository.normalizeDocId(question.topicId.ifBlank { "T_GEN" }, "T")
     )
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
@@ -1011,34 +1207,42 @@ class TtsRepository(
       }
       fs.saveQuestion(cleanQuestion, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    questionDao.insertQuestion(cleanQuestion)
-    courseDao.recalculateCounts(cleanQuestion.courseId)
+    database.withTransaction {
+      questionDao.insertQuestion(cleanQuestion)
+      courseDao.recalculateCounts(cleanQuestion.courseId)
+    }
     firestoreRepository?.let { fs ->
       courseDao.getCourseById(cleanQuestion.courseId)?.let { updatedCourse ->
-        try {
-          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-        } catch (_: Exception) {}
+        fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+          .onFailure { err -> Log.w("TtsRepository", "Failed to update course question count in cloud", err) }
       }
     }
   }
 
   suspend fun deleteQuestion(questionId: String, courseId: String? = null) = withContext(Dispatchers.IO) {
+    val cleanId = FirestoreRepository.normalizeDocId(questionId, "Q")
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to delete questions from cloud.")
       }
-      fs.deleteQuestion(questionId).getOrElse { throw it }
+      fs.deleteQuestion(cleanId).getOrElse { throw it }
     }
-    val q = if (courseId == null) questionDao.getQuestionById(questionId) else null
-    val targetCourseId = courseId ?: q?.courseId
-    questionDao.deleteQuestion(questionId)
+    val q = if (courseId == null) questionDao.getQuestionById(cleanId) ?: questionDao.getQuestionById(questionId) else null
+    val targetCourseId = courseId?.let { FirestoreRepository.normalizeDocId(it, "C") } ?: q?.courseId
+    database.withTransaction {
+      questionDao.deleteQuestion(cleanId)
+      if (cleanId != questionId) {
+        questionDao.deleteQuestion(questionId)
+      }
+      if (targetCourseId != null) {
+        courseDao.recalculateCounts(targetCourseId)
+      }
+    }
     if (targetCourseId != null) {
-      courseDao.recalculateCounts(targetCourseId)
       firestoreRepository?.let { fs ->
         courseDao.getCourseById(targetCourseId)?.let { updatedCourse ->
-          try {
-            fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-          } catch (_: Exception) {}
+          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+            .onFailure { err -> Log.w("TtsRepository", "Failed to sync course counts after question delete", err) }
         }
       }
     }
@@ -1065,9 +1269,9 @@ class TtsRepository(
 
   suspend fun saveNote(note: NoteEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
     val cleanNote = note.copy(
-      id = note.id.trim(),
-      courseId = note.courseId.trim(),
-      topicId = note.topicId.trim().ifBlank { "T_GEN" }
+      id = FirestoreRepository.normalizeDocId(note.id, "NOTE"),
+      courseId = FirestoreRepository.normalizeDocId(note.courseId, "C"),
+      topicId = FirestoreRepository.normalizeDocId(note.topicId.ifBlank { "T_GEN" }, "T")
     )
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
@@ -1075,34 +1279,42 @@ class TtsRepository(
       }
       fs.saveNote(cleanNote, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    noteDao.insertNote(cleanNote)
-    courseDao.recalculateCounts(cleanNote.courseId)
+    database.withTransaction {
+      noteDao.insertNote(cleanNote)
+      courseDao.recalculateCounts(cleanNote.courseId)
+    }
     firestoreRepository?.let { fs ->
       courseDao.getCourseById(cleanNote.courseId)?.let { updatedCourse ->
-        try {
-          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-        } catch (_: Exception) {}
+        fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+          .onFailure { err -> Log.w("TtsRepository", "Failed to update course note count in cloud", err) }
       }
     }
   }
 
   suspend fun deleteNote(noteId: String, courseId: String? = null) = withContext(Dispatchers.IO) {
+    val cleanId = FirestoreRepository.normalizeDocId(noteId, "NOTE")
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to delete notes from cloud.")
       }
-      fs.deleteNote(noteId).getOrElse { throw it }
+      fs.deleteNote(cleanId).getOrElse { throw it }
     }
-    val n = if (courseId == null) noteDao.getNoteById(noteId) else null
-    val targetCourseId = courseId ?: n?.courseId
-    noteDao.deleteNote(noteId)
+    val n = if (courseId == null) noteDao.getNoteById(cleanId) ?: noteDao.getNoteById(noteId) else null
+    val targetCourseId = courseId?.let { FirestoreRepository.normalizeDocId(it, "C") } ?: n?.courseId
+    database.withTransaction {
+      noteDao.deleteNote(cleanId)
+      if (cleanId != noteId) {
+        noteDao.deleteNote(noteId)
+      }
+      if (targetCourseId != null) {
+        courseDao.recalculateCounts(targetCourseId)
+      }
+    }
     if (targetCourseId != null) {
-      courseDao.recalculateCounts(targetCourseId)
       firestoreRepository?.let { fs ->
         courseDao.getCourseById(targetCourseId)?.let { updatedCourse ->
-          try {
-            fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
-          } catch (_: Exception) {}
+          fs.updateCourseCounts(updatedCourse.id, updatedCourse.totalQuestions, updatedCourse.totalNotes)
+            .onFailure { err -> Log.w("TtsRepository", "Failed to sync course counts after note delete", err) }
         }
       }
     }
@@ -1118,43 +1330,74 @@ class TtsRepository(
   }
 
   suspend fun savePastExam(exam: PastExamEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
+    val cleanExam = exam.copy(
+      id = FirestoreRepository.normalizeDocId(exam.id, "EXAM"),
+      courseId = FirestoreRepository.normalizeDocId(exam.courseId, "C")
+    )
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to save past exams to cloud.")
       }
-      fs.savePastExam(exam, isNewDocument = isNewDocument).getOrElse { throw it }
+      fs.savePastExam(cleanExam, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    pastExamDao.insertPastExam(exam)
+    pastExamDao.insertPastExam(cleanExam)
   }
 
   suspend fun deletePastExam(examId: String) = withContext(Dispatchers.IO) {
+    val cleanId = FirestoreRepository.normalizeDocId(examId, "EXAM")
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to delete past exams from cloud.")
       }
-      fs.deletePastExam(examId).getOrElse { throw it }
+      fs.deletePastExam(cleanId).getOrElse { throw it }
     }
-    pastExamDao.deletePastExam(examId)
+    pastExamDao.deletePastExam(cleanId)
+    if (cleanId != examId) {
+      pastExamDao.deletePastExam(examId)
+    }
   }
 
   // --- Quiz Attempts & Analytics ---
   fun getAttemptsForUserFlow(userId: String): Flow<List<QuizAttemptEntity>> = quizAttemptDao.getAttemptsForUserFlow(userId)
 
   suspend fun recordQuizAttempt(attempt: QuizAttemptEntity) = withContext(Dispatchers.IO) {
-    quizAttemptDao.insertAttempt(attempt)
-    userDao.incrementUserStats(attempt.userId, attempt.totalQuestions, attempt.correctCount)
-    // Reload active user state
-    val updatedUser = userDao.getUserById(attempt.userId)
-    if (_currentUser.value?.id == attempt.userId) {
+    val cleanId = FirestoreRepository.normalizeDocId(attempt.id, "attempt")
+    val cleanCourseId = FirestoreRepository.normalizeDocId(attempt.courseId.ifBlank { "GENERAL" }, "C")
+    val cleanAttempt = attempt.copy(id = cleanId, courseId = cleanCourseId)
+    database.withTransaction {
+      quizAttemptDao.insertAttempt(cleanAttempt)
+      userDao.incrementUserStats(cleanAttempt.userId, cleanAttempt.totalQuestions, cleanAttempt.correctCount)
+    }
+    val updatedUser = userDao.getUserById(cleanAttempt.userId)
+    if (_currentUser.value?.id == cleanAttempt.userId) {
       _currentUser.value = updatedUser
     }
-    // Update live student statistics in cloud Firestore when authenticated with Firebase
-    try {
-      if (firestoreRepository != null && FirebaseAuth.getInstance().currentUser != null) {
-        firestoreRepository?.updateUserStats(attempt.userId, attempt.totalQuestions, attempt.correctCount)
+    // Persist full quiz attempt + live student statistics in cloud Firestore when authenticated & connected
+    val fs = firestoreRepository
+    val fbUser = currentFirebaseUser()
+    if (fs != null && fbUser != null && fbUser.uid == cleanAttempt.userId && (connectivityObserver == null || isNetworkConnected())) {
+      val fsAttempt = FirestoreQuizAttempt(
+        id = cleanAttempt.id,
+        userId = fbUser.uid,
+        courseId = cleanAttempt.courseId,
+        courseTitle = cleanAttempt.courseTitle,
+        topicId = cleanAttempt.topicId ?: "",
+        topicTitle = cleanAttempt.topicTitle ?: "",
+        examId = cleanAttempt.examId ?: "",
+        isExamMode = cleanAttempt.isExamMode,
+        score = cleanAttempt.correctCount.toLong(),
+        incorrectCount = cleanAttempt.incorrectCount.toLong(),
+        totalQuestions = cleanAttempt.totalQuestions.toLong(),
+        percentage = cleanAttempt.scorePercent.toLong(),
+        timeSpentSeconds = cleanAttempt.timeSpentSeconds.toLong(),
+        answersJson = cleanAttempt.answersJson
+      )
+      fs.recordQuizAttempt(fsAttempt).onFailure { err ->
+        Log.e("TtsRepository", "Failed to sync quiz attempt to cloud", err)
       }
-    } catch (e: Exception) {
-      Log.e("TtsRepository", "Failed to sync user stats to cloud", e)
+      fs.updateUserStats(cleanAttempt.userId, cleanAttempt.totalQuestions, cleanAttempt.correctCount).onFailure { err ->
+        Log.e("TtsRepository", "Failed to sync user stats to cloud", err)
+      }
     }
   }
 
@@ -1191,7 +1434,8 @@ class TtsRepository(
   fun getBookmarksForUserFlow(userId: String): Flow<List<BookmarkEntity>> = bookmarkDao.getBookmarksForUserFlow(userId)
 
   suspend fun isBookmarked(userId: String, itemId: String): Boolean = withContext(Dispatchers.IO) {
-    bookmarkDao.isBookmarked(userId, itemId) > 0
+    val normalizedItemId = FirestoreRepository.normalizeDocId(itemId, "item")
+    bookmarkDao.isBookmarked(userId, itemId) > 0 || bookmarkDao.isBookmarked(userId, normalizedItemId) > 0
   }
 
   suspend fun toggleBookmark(
@@ -1202,27 +1446,65 @@ class TtsRepository(
     courseTitle: String,
     title: String
   ): Boolean = withContext(Dispatchers.IO) {
-    val isCurrentlyBookmarked = bookmarkDao.isBookmarked(userId, itemId) > 0
-    if (isCurrentlyBookmarked) {
-      bookmarkDao.deleteBookmark(userId, itemId)
+    val cleanType = if (itemType.equals("NOTE", ignoreCase = true)) "NOTE" else "QUESTION"
+    val normalizedItemId = FirestoreRepository.normalizeDocId(itemId, "item")
+    val normalizedCourseId = FirestoreRepository.normalizeDocId(courseId.ifBlank { "GENERAL" }, "C")
+    val existing = bookmarkDao.getBookmark(userId, normalizedItemId)
+      ?: bookmarkDao.getBookmark(userId, itemId)
+    val fs = firestoreRepository
+    val fbUser = currentFirebaseUser()
+    if (existing != null) {
+      bookmarkDao.deleteBookmark(userId, existing.itemId)
+      if (fs != null && fbUser != null && fbUser.uid == userId && (connectivityObserver == null || isNetworkConnected())) {
+        fs.removeBookmark(existing.id).onFailure { err ->
+          Log.w("TtsRepository", "Failed to remove bookmark ${existing.id} from cloud", err)
+        }
+      }
       false
     } else {
+      val bookmarkId = "bm_" + UUID.randomUUID().toString().replace("-", "").take(12)
       val bookmark = BookmarkEntity(
-        id = "bm_" + UUID.randomUUID().toString().take(8),
+        id = bookmarkId,
         userId = userId,
-        itemType = itemType,
-        itemId = itemId,
-        courseId = courseId,
+        itemType = cleanType,
+        itemId = normalizedItemId,
+        courseId = normalizedCourseId,
         courseTitle = courseTitle,
         title = title
       )
       bookmarkDao.insertBookmark(bookmark)
+      if (fs != null && fbUser != null && fbUser.uid == userId && (connectivityObserver == null || isNetworkConnected())) {
+        fs.addBookmark(
+          FirestoreBookmark(
+            id = bookmark.id,
+            userId = fbUser.uid,
+            itemType = cleanType,
+            questionId = normalizedItemId,
+            courseId = normalizedCourseId,
+            courseTitle = courseTitle,
+            topicId = "",
+            title = title
+          )
+        ).onFailure { err ->
+          Log.w("TtsRepository", "Failed to save bookmark ${bookmark.id} to cloud", err)
+        }
+      }
       true
     }
   }
 
   suspend fun deleteBookmark(id: String) = withContext(Dispatchers.IO) {
+    val existing = bookmarkDao.getBookmarkById(id)
     bookmarkDao.deleteBookmarkById(id)
+    val fs = firestoreRepository
+    val fbUser = currentFirebaseUser()
+    if (fs != null && fbUser != null && (existing == null || existing.userId == fbUser.uid) &&
+      (connectivityObserver == null || isNetworkConnected())
+    ) {
+      fs.removeBookmark(id).onFailure { err ->
+        Log.w("TtsRepository", "Failed to delete bookmark $id from cloud", err)
+      }
+    }
   }
 
   // --- Announcements ---
@@ -1230,23 +1512,30 @@ class TtsRepository(
   fun getAllAnnouncementsFlow(): Flow<List<AnnouncementEntity>> = announcementDao.getAllAnnouncementsFlow()
 
   suspend fun saveAnnouncement(announcement: AnnouncementEntity, isNewDocument: Boolean = false) = withContext(Dispatchers.IO) {
+    val cleanAnnouncement = announcement.copy(
+      id = FirestoreRepository.normalizeDocId(announcement.id, "ann")
+    )
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to broadcast announcements to cloud.")
       }
-      fs.saveAnnouncement(announcement, isNewDocument = isNewDocument).getOrElse { throw it }
+      fs.saveAnnouncement(cleanAnnouncement, isNewDocument = isNewDocument).getOrElse { throw it }
     }
-    announcementDao.insertAnnouncement(announcement)
+    announcementDao.insertAnnouncement(cleanAnnouncement)
   }
 
   suspend fun deleteAnnouncement(id: String) = withContext(Dispatchers.IO) {
+    val cleanId = FirestoreRepository.normalizeDocId(id, "ann")
     firestoreRepository?.let { fs ->
       if (FirebaseAuth.getInstance().currentUser == null) {
         throw IllegalStateException("Google Administrator sign-in required to delete announcements from cloud.")
       }
-      fs.deleteAnnouncement(id).getOrElse { throw it }
+      fs.deleteAnnouncement(cleanId).getOrElse { throw it }
     }
-    announcementDao.deleteAnnouncement(id)
+    announcementDao.deleteAnnouncement(cleanId)
+    if (cleanId != id) {
+      announcementDao.deleteAnnouncement(id)
+    }
   }
 
   // --- Access Codes & Premium Pass Management ---
@@ -1547,6 +1836,7 @@ class TtsRepository(
     val notes = noteDao.getCount()
     val pastExams = pastExamDao.getCount()
     val attempts = if (!userId.isNullOrBlank()) quizAttemptDao.getAttemptsForUser(userId).size else 0
+    val bookmarks = if (!userId.isNullOrBlank()) bookmarkDao.getCountForUser(userId) else 0
     val verifiedTimeStr = prefDao.getPreference("offline_cache_verified_at")
     val verifiedTime = verifiedTimeStr?.toLongOrNull() ?: System.currentTimeMillis()
 
@@ -1557,7 +1847,7 @@ class TtsRepository(
       cachedNotesCount = notes,
       cachedPastExamsCount = pastExams,
       cachedQuizAttemptsCount = attempts,
-      cachedBookmarksCount = 0,
+      cachedBookmarksCount = bookmarks,
       isOfflineReady = courses > 0 && questions > 0 && notes > 0,
       lastCacheVerifiedAt = verifiedTime
     )

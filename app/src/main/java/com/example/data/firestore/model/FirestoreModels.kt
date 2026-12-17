@@ -2,15 +2,18 @@ package com.example.data.firestore.model
 
 import com.example.data.local.model.AccessCodeEntity
 import com.example.data.local.model.AnnouncementEntity
+import com.example.data.local.model.BookmarkEntity
 import com.example.data.local.model.CourseEntity
 import com.example.data.local.model.NoteEntity
 import com.example.data.local.model.PastExamEntity
 import com.example.data.local.model.QuestionEntity
+import com.example.data.local.model.QuizAttemptEntity
 import com.example.data.local.model.TopicEntity
 import com.example.data.local.model.UserEntity
 import androidx.annotation.Keep
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.PropertyName
 import com.google.firebase.firestore.ServerTimestamp
 
 @Keep
@@ -293,23 +296,70 @@ data class FirestoreQuizAttempt(
   val id: String = "",
   val userId: String = "",
   val courseId: String = "",
+  val courseTitle: String = "",
   val topicId: String = "",
+  val topicTitle: String = "",
+  val examId: String = "",
+  @get:PropertyName("isExamMode") @PropertyName("isExamMode") val isExamMode: Boolean = false,
   val score: Long = 0L,
+  val incorrectCount: Long = 0L,
   val totalQuestions: Long = 0L,
   val percentage: Long = 0L,
+  val timeSpentSeconds: Long = 0L,
+  val answersJson: String = "",
   @ServerTimestamp val completedAt: Timestamp? = null
-)
+) {
+  fun toEntity(fallbackUserId: String = ""): QuizAttemptEntity {
+    val total = totalQuestions.toInt().coerceAtLeast(1)
+    val correct = score.toInt().coerceIn(0, total)
+    val incorrect = if (incorrectCount > 0L) incorrectCount.toInt().coerceIn(0, total) else (total - correct).coerceAtLeast(0)
+    return QuizAttemptEntity(
+      id = id,
+      userId = userId.ifBlank { fallbackUserId },
+      courseId = courseId,
+      courseTitle = courseTitle.ifBlank { courseId },
+      topicId = topicId.ifBlank { null },
+      topicTitle = topicTitle.ifBlank { null },
+      examId = examId.ifBlank { null },
+      isExamMode = isExamMode,
+      totalQuestions = total,
+      correctCount = correct,
+      incorrectCount = incorrect,
+      scorePercent = percentage.toInt().coerceIn(0, 100),
+      timeSpentSeconds = timeSpentSeconds.toInt().coerceAtLeast(0),
+      timestamp = completedAt?.toDate()?.time ?: System.currentTimeMillis(),
+      answersJson = answersJson
+    )
+  }
+}
 
 @Keep
 @IgnoreExtraProperties
 data class FirestoreBookmark(
   val id: String = "",
   val userId: String = "",
+  val itemType: String = "QUESTION",
   val questionId: String = "",
   val courseId: String = "",
+  val courseTitle: String = "",
   val topicId: String = "",
+  val title: String = "",
   @ServerTimestamp val savedAt: Timestamp? = null
-)
+) {
+  fun toEntity(fallbackUserId: String = ""): BookmarkEntity {
+    val cleanType = if (itemType.equals("NOTE", ignoreCase = true)) "NOTE" else "QUESTION"
+    return BookmarkEntity(
+      id = id,
+      userId = userId.ifBlank { fallbackUserId },
+      itemType = cleanType,
+      itemId = questionId.ifBlank { id },
+      courseId = courseId,
+      courseTitle = courseTitle.ifBlank { courseId },
+      title = title.ifBlank { if (cleanType == "NOTE") "Saved Revision Note" else "Saved Question" },
+      timestamp = savedAt?.toDate()?.time ?: System.currentTimeMillis()
+    )
+  }
+}
 
 @Keep
 @IgnoreExtraProperties

@@ -231,24 +231,34 @@
         "id": { "type": "string" },
         "userId": { "type": "string" },
         "courseId": { "type": "string" },
+        "courseTitle": { "type": "string" },
         "topicId": { "type": "string" },
+        "topicTitle": { "type": "string" },
+        "examId": { "type": "string" },
+        "isExamMode": { "type": "boolean" },
         "score": { "type": "integer" },
+        "incorrectCount": { "type": "integer" },
         "totalQuestions": { "type": "integer" },
         "percentage": { "type": "integer" },
+        "timeSpentSeconds": { "type": "integer" },
+        "answersJson": { "type": "string" },
         "completedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "courseId", "score", "totalQuestions", "percentage", "completedAt"]
     },
     "Bookmark": {
       "title": "Bookmark",
-      "description": "Saved question bookmark for later review",
+      "description": "Saved question or note bookmark for later review",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "userId": { "type": "string" },
+        "itemType": { "type": "string", "enum": ["QUESTION", "NOTE"] },
         "questionId": { "type": "string" },
         "courseId": { "type": "string" },
+        "courseTitle": { "type": "string" },
         "topicId": { "type": "string" },
+        "title": { "type": "string" },
         "savedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "questionId", "courseId", "savedAt"]
@@ -267,7 +277,8 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "courseId", "title", "content", "createdAt"]
     }
