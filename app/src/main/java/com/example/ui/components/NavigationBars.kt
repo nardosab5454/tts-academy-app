@@ -145,14 +145,12 @@ fun AppHeader(
         // Profile icon removed from top per user request (Profile is directly in the bottom navigation)
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(4.dp)
+          horizontalArrangement = Arrangement.spacedBy(0.dp)
         ) {
           if (onAiTutorClick != null) {
             IconButton(
               onClick = onAiTutorClick,
-              modifier = Modifier
-                .size(40.dp)
-                .testTag("ai_tutor_icon_button")
+              modifier = Modifier.testTag("ai_tutor_icon_button")
             ) {
               Icon(
                 imageVector = Icons.Default.AutoAwesome,
@@ -167,9 +165,7 @@ fun AppHeader(
           if (onToggleTheme != null) {
             IconButton(
               onClick = onToggleTheme,
-              modifier = Modifier
-                .size(40.dp)
-                .testTag("theme_toggle_button")
+              modifier = Modifier.testTag("theme_toggle_button")
             ) {
               Icon(
                 imageVector = if (isDark) Icons.Default.LightMode else Icons.Default.DarkMode,
@@ -182,9 +178,7 @@ fun AppHeader(
 
           IconButton(
             onClick = onSearchClick,
-            modifier = Modifier
-              .size(40.dp)
-              .testTag("search_icon_button")
+            modifier = Modifier.testTag("search_icon_button")
           ) {
             Icon(
               imageVector = Icons.Default.Search,
@@ -196,9 +190,7 @@ fun AppHeader(
 
           IconButton(
             onClick = onNotificationsClick,
-            modifier = Modifier
-              .size(40.dp)
-              .testTag("notifications_icon_button")
+            modifier = Modifier.testTag("notifications_icon_button")
           ) {
             BadgedBox(
               badge = {

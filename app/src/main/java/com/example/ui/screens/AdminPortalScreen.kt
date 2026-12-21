@@ -1414,7 +1414,9 @@ private fun AdminAddQuestionTab(
   }
 
   LaunchedEffect(selectedCourseId, courseTopics) {
-    if (courseTopics.isNotEmpty() && (selectedTopicId.isBlank() || courseTopics.none { it.id == selectedTopicId })) {
+    if (courseTopics.isEmpty()) {
+      selectedTopicId = ""
+    } else if (selectedTopicId.isBlank() || courseTopics.none { it.id == selectedTopicId }) {
       selectedTopicId = courseTopics.first().id
     }
   }
@@ -1673,7 +1675,9 @@ private fun AdminAddNoteTab(
   }
 
   LaunchedEffect(selectedCourseId, courseTopics) {
-    if (courseTopics.isNotEmpty() && (selectedTopicId.isBlank() || courseTopics.none { it.id == selectedTopicId })) {
+    if (courseTopics.isEmpty()) {
+      selectedTopicId = ""
+    } else if (selectedTopicId.isBlank() || courseTopics.none { it.id == selectedTopicId }) {
       selectedTopicId = courseTopics.first().id
     }
   }

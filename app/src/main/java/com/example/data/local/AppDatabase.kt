@@ -5,6 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
+import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.local.dao.AccessCodeDao
 import com.example.data.local.dao.AnnouncementDao
@@ -217,42 +218,44 @@ abstract class AppDatabase : RoomDatabase() {
     }
 
     suspend fun populateDatabase(database: AppDatabase) {
-      // Seed default users
-      val userDao = database.userDao()
-      SeedData.getDefaultUsers().forEach { userDao.insertUser(it) }
+      database.withTransaction {
+        // Seed default users
+        val userDao = database.userDao()
+        SeedData.getDefaultUsers().forEach { userDao.insertUser(it) }
 
-      // Seed courses
-      val courseDao = database.courseDao()
-      courseDao.insertCourses(SeedData.getCourses())
+        // Seed courses
+        val courseDao = database.courseDao()
+        courseDao.insertCourses(SeedData.getCourses())
 
-      // Seed topics
-      val topicDao = database.topicDao()
-      topicDao.insertTopics(SeedData.getTopics())
+        // Seed topics
+        val topicDao = database.topicDao()
+        topicDao.insertTopics(SeedData.getTopics())
 
-      // Seed questions
-      val questionDao = database.questionDao()
-      questionDao.insertQuestions(SeedData.getQuestions())
+        // Seed questions
+        val questionDao = database.questionDao()
+        questionDao.insertQuestions(SeedData.getQuestions())
 
-      // Seed notes
-      val noteDao = database.noteDao()
-      noteDao.insertNotes(SeedData.getNotes())
+        // Seed notes
+        val noteDao = database.noteDao()
+        noteDao.insertNotes(SeedData.getNotes())
 
-      // Seed past exams
-      val pastExamDao = database.pastExamDao()
-      pastExamDao.insertPastExams(SeedData.getPastExams())
+        // Seed past exams
+        val pastExamDao = database.pastExamDao()
+        pastExamDao.insertPastExams(SeedData.getPastExams())
 
-      // Seed announcements
-      val announcementDao = database.announcementDao()
-      announcementDao.insertAnnouncements(SeedData.getAnnouncements())
+        // Seed announcements
+        val announcementDao = database.announcementDao()
+        announcementDao.insertAnnouncements(SeedData.getAnnouncements())
 
-      // Seed access codes
-      val accessCodeDao = database.accessCodeDao()
-      accessCodeDao.insertAccessCodes(SeedData.getAccessCodes())
+        // Seed access codes
+        val accessCodeDao = database.accessCodeDao()
+        accessCodeDao.insertAccessCodes(SeedData.getAccessCodes())
 
-      // Seed preferences
-      val prefDao = database.userPreferenceDao()
-      prefDao.setPreference(UserPreferenceEntity("active_user_id", ""))
-      prefDao.setPreference(UserPreferenceEntity("app_theme", "SYSTEM"))
+        // Seed preferences
+        val prefDao = database.userPreferenceDao()
+        prefDao.setPreference(UserPreferenceEntity("active_user_id", ""))
+        prefDao.setPreference(UserPreferenceEntity("app_theme", "SYSTEM"))
+      }
     }
   }
 }

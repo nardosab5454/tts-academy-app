@@ -58,6 +58,8 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.AcademicBluePrimary
@@ -416,6 +418,15 @@ fun onGoogleSignInClicked(
     } catch (e: GetCredentialCancellationException) {
       Log.w("Auth", "Google Sign-In flow cancelled: ${e.message}", e)
       onAuthCancelled()
+    } catch (e: NoCredentialException) {
+      Log.w("Auth", "No Google credentials available on device: ${e.message}", e)
+      onAuthError("No Google account found on this device. Please add a Google account in device Settings and try again.")
+    } catch (e: GetCredentialException) {
+      Log.e("Auth", "Credential Manager error: ${e.type} - ${e.message}", e)
+      onAuthError(
+        if (BuildConfig.DEBUG) (e.localizedMessage ?: "Google Sign-In failed (${e.type})")
+        else "Unable to retrieve Google credentials. Please check your connection and try again."
+      )
     } catch (e: Exception) {
       val errorMsg = e.message ?: ""
       if (BuildConfig.DEBUG) {
@@ -483,6 +494,12 @@ fun attemptAutoSignIn(
       } else {
         onUnauthenticated()
       }
+    } catch (e: NoCredentialException) {
+      Log.d("Auth", "Auto sign-in skipped: no authorized Google credential available")
+      onUnauthenticated()
+    } catch (e: GetCredentialException) {
+      Log.d("Auth", "Auto sign-in skipped (${e.type}): ${e.message}")
+      onUnauthenticated()
     } catch (e: Exception) {
       Log.d("Auth", "Auto sign-in silent check: ${e.message}")
       onUnauthenticated()

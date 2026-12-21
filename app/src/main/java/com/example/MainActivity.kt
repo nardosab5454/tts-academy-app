@@ -142,15 +142,16 @@ fun AppContent(
     }
   }
 
-  if (firebaseUser == null || currentUser == null) {
+  val activeFirebaseUser = firebaseUser
+  if (activeFirebaseUser == null || currentUser == null) {
     SignInScreen(
-      isSyncingProfile = firebaseUser != null && (currentUser == null || isAuthenticating),
+      isSyncingProfile = activeFirebaseUser != null && (currentUser == null || isAuthenticating),
       onAuthSuccess = {
         firebaseUser = FirebaseAuth.getInstance().currentUser
       }
     )
   } else {
-    key(firebaseUser!!.uid) {
+    key(activeFirebaseUser.uid) {
       TtsAcademyApp(viewModel = viewModel)
     }
   }
@@ -216,7 +217,9 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
   val isVerifiedPrimaryAdmin = fbCurrentUser?.let { fb ->
     fb.isEmailVerified && FirestoreRepository.isPrimaryAdminEmail(fb.email)
   } == true
+  val adminClaimState = rememberAdminClaimState()
   val isAdminUser = currentUser?.role?.trim()?.uppercase() in setOf("ADMIN", "SUPER_ADMIN") ||
+    adminClaimState.hasAdminClaim ||
     cloudAdminDiagnostic?.hasWriteReadyAuth == true ||
     isVerifiedPrimaryAdmin
   val isUnlocked = isAdminUser || currentUser?.isPremium == true
@@ -300,6 +303,7 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
     snackbarHost = { SnackbarHost(snackbarHostState) },
     topBar = {
       if (isMainTabScreen) {
+        val systemInDark = isSystemInDarkTheme()
         AppHeader(
           user = currentUser,
           unreadAnnouncementsCount = unreadAnnouncementsCount,
@@ -312,12 +316,12 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
           onAiTutorClick = { viewModel.openContextAwareChat(course = selectedCourse) },
           currentTheme = appTheme,
           onToggleTheme = {
-            val isDark = when (appTheme) {
+            val isCurrentlyDark = when (appTheme) {
               "LIGHT" -> false
               "DARK" -> true
-              else -> false
+              else -> systemInDark
             }
-            viewModel.setAppTheme(if (isDark) "LIGHT" else "DARK")
+            viewModel.setAppTheme(if (isCurrentlyDark) "LIGHT" else "DARK")
           },
           isOnline = isOnline
         )
@@ -755,10 +759,7 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
         }
 
         Screen.ADMIN_PORTAL -> {
-          val adminClaimState = rememberAdminClaimState()
-          val hasAdminAccess = adminClaimState.hasAdminClaim ||
-            isAdminUser ||
-            cloudAdminDiagnostic?.hasWriteReadyAuth == true
+          val hasAdminAccess = isAdminUser
           if (hasAdminAccess) {
             LaunchedEffect(Unit) {
               if (cloudAdminDiagnostic == null) {
@@ -880,8 +881,9 @@ fun TtsAcademyApp(viewModel: MainViewModel) {
         }
 
         Screen.AUTH -> {
-          // Handled or routed to profile/switch account
-          viewModel.navigateTo(Screen.PROFILE)
+          LaunchedEffect(Unit) {
+            viewModel.navigateTo(Screen.PROFILE)
+          }
         }
       }
     }

@@ -221,7 +221,6 @@ class TtsRepository(
 
   private suspend fun reconcileCoursesFromCloud(entities: List<CourseEntity>) {
     if (entities.isEmpty()) return
-    markCloudCurriculumSynced()
     database.withTransaction {
       courseDao.insertCourses(entities)
       val validCourseIds = entities.map { it.id }
@@ -231,6 +230,7 @@ class TtsRepository(
       noteDao.deleteNotesForCoursesNotIn(validCourseIds)
       pastExamDao.deletePastExamsForCoursesNotIn(validCourseIds)
       validCourseIds.forEach { courseDao.recalculateCounts(it) }
+      markCloudCurriculumSynced()
     }
   }
 

@@ -666,12 +666,16 @@ fun ProfileScreen(
                   dailyGoalMinutes -= 5
                   hasUnsavedChanges = true
                 }
-              },
-              modifier = Modifier
-                .size(36.dp)
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape)
+              }
             ) {
-              Icon(Icons.Default.Remove, contentDescription = "Decrease Goal", modifier = Modifier.size(18.dp))
+              Box(
+                modifier = Modifier
+                  .size(36.dp)
+                  .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape),
+                contentAlignment = Alignment.Center
+              ) {
+                Icon(Icons.Default.Remove, contentDescription = "Decrease Goal", modifier = Modifier.size(18.dp))
+              }
             }
 
             Slider(
@@ -695,12 +699,16 @@ fun ProfileScreen(
                   dailyGoalMinutes += 5
                   hasUnsavedChanges = true
                 }
-              },
-              modifier = Modifier
-                .size(36.dp)
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape)
+              }
             ) {
-              Icon(Icons.Default.Add, contentDescription = "Increase Goal", modifier = Modifier.size(18.dp))
+              Box(
+                modifier = Modifier
+                  .size(36.dp)
+                  .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f), CircleShape),
+                contentAlignment = Alignment.Center
+              ) {
+                Icon(Icons.Default.Add, contentDescription = "Increase Goal", modifier = Modifier.size(18.dp))
+              }
             }
           }
 
@@ -1385,15 +1393,7 @@ fun ProfileScreen(
         Row(
           modifier = Modifier
             .fillMaxWidth()
-            .clickable {
-              coroutineScope.launch {
-                try {
-                  CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
-                } catch (_: Exception) {}
-                FirebaseAuth.getInstance().signOut()
-              }
-              onSignOut()
-            }
+            .clickable { onSignOut() }
             .padding(18.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween

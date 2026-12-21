@@ -166,7 +166,7 @@ fun CoursesScreen(
       IconButton(
         onClick = onRefreshCloud,
         enabled = !isRefreshing,
-        modifier = Modifier.size(36.dp).testTag("refresh_courses_button")
+        modifier = Modifier.testTag("refresh_courses_button")
       ) {
         if (isRefreshing) {
           CircularProgressIndicator(
